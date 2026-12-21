@@ -3,8 +3,29 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import * as hostTui from "@earendil-works/pi-tui";
 
-import { ModalEditor } from "../index.js";
+// Pi 0.78 draws SGR cursors; 1.4 defers APC fake cursors to the compositor.
+// Strip only known metadata for display assertions, never arbitrary controls.
+export function stripHostCursorMarkers(text: string): string {
+  return text
+    .replaceAll(hostTui.CURSOR_MARKER, "")
+    .replaceAll("\x1b_pi:fc\x07", "")
+    .replaceAll("\x1b_pi:/fc\x07", "");
+}
+
+export const hostUsesFakeCursor = "renderFakeCursor" in hostTui;
+export function hostFakeCursor(text: string): string {
+  return hostUsesFakeCursor
+    ? `\x1b_pi:fc\x07${text}\x1b_pi:/fc\x07`
+    : `\x1b[7m${text}\x1b[0m`;
+}
+
+import {
+  createPiVimEditorFactory,
+  ModalEditor,
+  type PiVimEditorHandle,
+} from "../index.js";
 
 type ModalEditorConstructorArgs = ConstructorParameters<typeof ModalEditor>;
 
@@ -145,6 +166,22 @@ export function createExtensionApiHarness(): ExtensionApiHarness {
   return harness as unknown as ExtensionApiHarness;
 }
 
+/** Install the composable factory behind Pi's legacy extension lifecycle for tests. */
+export function installPiVimForTest(pi: ExtensionAPI): void {
+  let handle: PiVimEditorHandle | undefined;
+
+  pi.on("session_start", (_event, ctx) => {
+    handle?.cleanup({ reason: "reload" });
+    handle = createPiVimEditorFactory(pi, ctx);
+    ctx.ui.setEditorComponent(handle.factory);
+  });
+
+  pi.on("session_shutdown", (event) => {
+    handle?.cleanup(event);
+    handle = undefined;
+  });
+}
+
 export const stubTheme = {
   borderColor: (s: string) => s,
   fg: (_k: string, s: string) => s,
@@ -153,6 +190,7 @@ export const stubTheme = {
 
 export const stubKeybindings = {
   matches: () => false,
+  getKeys: () => [],
 } as unknown as ModalEditorConstructorArgs[2];
 
 /**

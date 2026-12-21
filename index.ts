@@ -4,7 +4,6 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
-  CURSOR_MARKER,
   Key,
   matchesKey,
   truncateToWidth,
@@ -23,17 +22,18 @@ import {
   resolveClipboardMirrorPolicy,
 } from "./clipboard-policy.js";
 import {
-  BLOCK_CURSOR_SHAPE,
+  CURSOR_SHAPE_SEQUENCES,
   type CursorShapeCleanup,
   type CursorShapeRuntime,
   type CursorShapeSequence,
   enableCursorShapeSupport,
   getCursorShapeRuntime,
   hasPromptCursorMarker,
-  INSERT_CURSOR_SHAPE,
   stripSoftwareCursorWhenHardwareCursorIsUsed,
 } from "./cursor-shape.js";
+import { ExHistory } from "./ex-history.js";
 import {
+  createCursorBindingResolver,
   isBackspaceLikeInput,
   isCountStarter,
   isDigit,
@@ -55,20 +55,32 @@ import {
   type ModeColorKey,
   resolveModeColors,
 } from "./mode-colors.js";
-import { fitModeLabel } from "./mode-label.js";
+import { fitModeLabel, layoutTopModeLabel } from "./mode-label.js";
 import {
   findCharMotionTarget,
   findFirstNonWhitespaceColumn,
   findParagraphMotionTarget,
+  getGraphemeStartAtOffset,
   getLineGraphemes,
   reverseCharMotion,
   type WordMotionClass,
 } from "./motions.js";
 import {
+  getPiEditorCompatibilityError,
+  probePiEditorCursor,
+  runPiEditorAction,
+} from "./pi-editor-actions.js";
+import {
+  type CursorShapeSettings,
+  DEFAULT_CURSOR_SHAPE_SETTINGS,
   DEFAULT_EX_COMMAND_SETTINGS,
   type ExCommandSettings,
+  type LabelPosition,
   readPiVimSettings,
+  resolveCursorShapeSettings,
   resolveExCommandSettings,
+  resolveHistoryNavigation,
+  resolveLabelPosition,
   resolveSurfaceSyncMaps,
   type SurfaceSyncMap,
 } from "./settings.js";
@@ -89,24 +101,21 @@ import type {
 } from "./types.js";
 import {
   CHAR_MOTION_KEYS,
-  CTRL_A,
-  CTRL_E,
-  CTRL_K,
   CTRL_R,
   CTRL_UNDERSCORE,
-  ESC_DOWN,
-  ESC_LEFT,
-  ESC_RIGHT,
-  ESC_UP,
-  NEWLINE,
   NORMAL_KEYS,
 } from "./types.js";
 import {
   clampVisualPosition,
+  findDisplayLineTarget,
   getInclusiveEndColumn,
   getVisualLineRange,
+  getVisualRenderSpan,
+  highlightRenderedTextRange,
   isVisualMode,
   orderVisualEndpoints,
+  prepareVisualRenderRange,
+  type VisualLayoutLine,
   type VisualMode,
   type VisualPosition,
 } from "./visual.js";
@@ -128,224 +137,13 @@ const MODE_COLOR_KEYS: readonly ModeColorKey[] = [
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";
 const BRACKETED_PASTE_END_TAIL = BRACKETED_PASTE_END.slice(1);
-const REVERSE_VIDEO_START = "\x1b[7m";
-const REVERSE_VIDEO_END = "\x1b[27m";
 const MAX_COUNT = 9999;
-
-type VisualSelectionRange = { start: number; end: number };
-
-type RenderLayoutLine = {
-  logicalLine: number;
-  startIndex: number;
-  text: string;
-};
-
-type WrappedLineChunk = Pick<RenderLayoutLine, "startIndex" | "text">;
-
-const renderLayoutSegmenter = new Intl.Segmenter(undefined, {
-  granularity: "grapheme",
-});
-const PASTE_MARKER_SEGMENT = /^\[paste #(\d+)( (\+\d+ lines|\d+ chars))?\]$/;
-
-function isPasteMarkerSegment(segment: string): boolean {
-  return segment.length >= 10 && PASTE_MARKER_SEGMENT.test(segment);
-}
-
-/**
- * pi-tui's offset-preserving wordWrapLine helper is internal and unavailable
- * from Pi's bundled runtime. Keep the equivalent layout logic here because
- * visual-selection painting needs source offsets that wrapTextWithAnsi omits.
- */
-function wrapLineForRenderLayout(
-  line: string,
-  maxWidth: number,
-  preSegmented?: Intl.SegmentData[],
-): WrappedLineChunk[] {
-  if (!line || maxWidth <= 0) return [{ text: "", startIndex: 0 }];
-
-  if (visibleWidth(line) <= maxWidth) {
-    return [{ text: line, startIndex: 0 }];
-  }
-
-  const chunks: WrappedLineChunk[] = [];
-  const segments = preSegmented ?? [...renderLayoutSegmenter.segment(line)];
-  let currentWidth = 0;
-  let chunkStart = 0;
-  let wrapOpportunityIndex = -1;
-  let wrapOpportunityWidth = 0;
-
-  for (let i = 0; i < segments.length; i++) {
-    const segment = segments[i];
-    if (!segment) continue;
-    const grapheme = segment.segment;
-    const graphemeWidth = visibleWidth(grapheme);
-    const charIndex = segment.index;
-    const isWhitespace = !isPasteMarkerSegment(grapheme) && /\s/.test(grapheme);
-
-    if (currentWidth + graphemeWidth > maxWidth) {
-      if (
-        wrapOpportunityIndex >= 0 &&
-        currentWidth - wrapOpportunityWidth + graphemeWidth <= maxWidth
-      ) {
-        chunks.push({
-          text: line.slice(chunkStart, wrapOpportunityIndex),
-          startIndex: chunkStart,
-        });
-        chunkStart = wrapOpportunityIndex;
-        currentWidth -= wrapOpportunityWidth;
-      } else if (chunkStart < charIndex) {
-        chunks.push({
-          text: line.slice(chunkStart, charIndex),
-          startIndex: chunkStart,
-        });
-        chunkStart = charIndex;
-        currentWidth = 0;
-      }
-      wrapOpportunityIndex = -1;
-    }
-
-    if (graphemeWidth > maxWidth) {
-      const subChunks = wrapLineForRenderLayout(grapheme, maxWidth);
-      for (const subChunk of subChunks.slice(0, -1)) {
-        chunks.push({
-          text: subChunk.text,
-          startIndex: charIndex + subChunk.startIndex,
-        });
-      }
-      const lastSubChunk = subChunks[subChunks.length - 1];
-      if (lastSubChunk) {
-        chunkStart = charIndex + lastSubChunk.startIndex;
-        currentWidth = visibleWidth(lastSubChunk.text);
-      }
-      wrapOpportunityIndex = -1;
-      continue;
-    }
-
-    currentWidth += graphemeWidth;
-    const next = segments[i + 1];
-    if (
-      isWhitespace &&
-      next &&
-      (isPasteMarkerSegment(next.segment) || !/\s/.test(next.segment))
-    ) {
-      wrapOpportunityIndex = next.index;
-      wrapOpportunityWidth = currentWidth;
-    }
-  }
-
-  chunks.push({ text: line.slice(chunkStart), startIndex: chunkStart });
-  return chunks;
-}
 
 function getRuntimeInternals<T>(value: unknown): T {
   // SAFETY: callers guard optional runtime internals before use.
   return value as T;
 }
 
-function ansiSequenceLength(text: string, index: number): number {
-  if (text.startsWith(CURSOR_MARKER, index)) return CURSOR_MARKER.length;
-  if (text[index] !== "\x1b") return 0;
-
-  const next = text[index + 1];
-  if (next === "[") {
-    for (let cursor = index + 2; cursor < text.length; cursor++) {
-      const code = text.charCodeAt(cursor);
-      if (code >= 0x40 && code <= 0x7e) {
-        return cursor - index + 1;
-      }
-    }
-  }
-
-  if (next === "]" || next === "^" || next === "_") {
-    for (let cursor = index + 2; cursor < text.length; cursor++) {
-      if (text[cursor] === "\x07") return cursor - index + 1;
-      if (text[cursor] === "\x1b" && text[cursor + 1] === "\\") {
-        return cursor - index + 2;
-      }
-    }
-  }
-
-  return Math.min(2, text.length - index);
-}
-
-function highlightRenderedLine(
-  line: string,
-  layout: RenderLayoutLine,
-  selection: VisualSelectionRange,
-  paddingX: number,
-): string {
-  const selectedCells = new Set<number>();
-  let sourceCellWidth = 0;
-
-  for (const grapheme of getLineGraphemes(layout.text)) {
-    const start = layout.startIndex + grapheme.start;
-    const end = layout.startIndex + grapheme.end;
-    const cellWidth = visibleWidth(
-      layout.text.slice(grapheme.start, grapheme.end),
-    );
-    if (start < selection.end && end > selection.start) {
-      for (let cell = 0; cell < cellWidth; cell++) {
-        selectedCells.add(sourceCellWidth + cell);
-      }
-    }
-    sourceCellWidth += cellWidth;
-  }
-
-  if (selectedCells.size === 0) return line;
-
-  let result = "";
-  let visibleColumn = 0;
-  let reverseVideo = false;
-  let selectionActive = false;
-
-  for (let index = 0; index < line.length; ) {
-    const controlLength = ansiSequenceLength(line, index);
-    if (controlLength > 0) {
-      const control = line.slice(index, index + controlLength);
-      if (
-        selectionActive &&
-        (control === REVERSE_VIDEO_START ||
-          control === REVERSE_VIDEO_END ||
-          control === "\x1b[0m")
-      ) {
-        result += REVERSE_VIDEO_END;
-        selectionActive = false;
-      }
-      result += control;
-      if (control === REVERSE_VIDEO_START) reverseVideo = true;
-      if (control === REVERSE_VIDEO_END || control === "\x1b[0m") {
-        reverseVideo = false;
-      }
-      index += controlLength;
-      continue;
-    }
-
-    const codePoint = line.codePointAt(index);
-    if (codePoint === undefined) break;
-    const character = String.fromCodePoint(codePoint);
-    const cellWidth = visibleWidth(character);
-    const sourceCellIndex = visibleColumn - paddingX;
-    const selected =
-      sourceCellIndex >= 0 &&
-      sourceCellIndex < sourceCellWidth &&
-      selectedCells.has(sourceCellIndex);
-
-    if (selected && !reverseVideo && !selectionActive) {
-      result += REVERSE_VIDEO_START;
-      selectionActive = true;
-    } else if (!selected && selectionActive) {
-      result += REVERSE_VIDEO_END;
-      selectionActive = false;
-    }
-
-    result += character;
-    visibleColumn += cellWidth;
-    index += character.length;
-  }
-
-  if (selectionActive) result += REVERSE_VIDEO_END;
-  return result;
-}
 const TEXT_INSERT_REPEAT_KEYS = new Set(["i", "a", "A", "I"]);
 const OPEN_LINE_REPEAT_KEYS = new Set(["o", "O"]);
 const REPEATABLE_COMMAND_START_KEYS = new Set([
@@ -456,6 +254,9 @@ type ModalEditorInternals = {
   pushUndoSnapshot?: () => void;
   setCursorCol?: (col: number) => void;
   undoStack?: { readonly length: number; pop(): unknown; stack: unknown[] };
+  lastWidth?: number;
+  scrollOffset?: number;
+  buildVisualLineMap?: (width: number) => VisualLayoutLine[];
 };
 
 type CustomEditorConstructorArgs = ConstructorParameters<typeof CustomEditor>;
@@ -469,6 +270,7 @@ type TranscriptViewport = {
 };
 
 type ModalEditorOptions = {
+  labelPosition?: LabelPosition;
   labelColorizers?: ModeColorizers | null;
   borderColorizers?: ModeColorizers | null;
   // Per-mode paint policy for each surface. "mode" paints the mode color;
@@ -485,6 +287,7 @@ type ModalEditorOptions = {
   // Reverse-video transform applied to the label. When the label defers to the
   // host color it is wrapped with this so it keeps its block styling.
   labelTransform?: ((s: string) => string) | null;
+  selectionColorizer?: ((s: string) => string) | null;
 };
 
 export class ModalEditor extends CustomEditor {
@@ -494,20 +297,24 @@ export class ModalEditor extends CustomEditor {
   private pendingOperator: PendingOperator = null;
   private prefixCount: string = "";
   private operatorCount: string = "";
+  private pendingZ: boolean = false;
   private pendingG: boolean = false;
   private pendingGCount: string = "";
+  private displayLineWidth: number | null = null;
+  private displayWantedColumn: number | null = null;
+  private displayPageRows: number | null = null;
+  private halfPageRows: number | null = null;
   private pendingReplace: boolean = false;
   private visualAnchor: VisualPosition | null = null;
   private pendingExCommand: string | null = null;
+  private readonly exHistory = new ExHistory();
   private acceptingBracketedPasteInExCommand: boolean = false;
   private pendingEscWhileAcceptingBracketedPasteInExCommand: boolean = false;
   private discardingPasteAfterNewlineInExCommand: boolean = false;
   private lastCharMotion: LastCharMotion | null = null;
   private discardingBracketedPasteInNormalMode: boolean = false;
   private pendingEscWhileDiscardingBracketedPasteInNormalMode: boolean = false;
-  private acceptingBracketedPasteInNormalMode: boolean = false;
-  private pendingEscWhileAcceptingBracketedPasteInNormalMode: boolean = false;
-  private bracketedPasteEndTailInNormalMode: string = "";
+  private historyNavigation = true;
   private wordBoundaryCache = new WordBoundaryCache();
   private readonly redoStack: EditorSnapshot[] = [];
   private lastRepeatableCommand: RepeatableCommand | null = null;
@@ -527,6 +334,10 @@ export class ModalEditor extends CustomEditor {
   private undoWindow: { floor: number; openVersion: number } | null = null;
   private currentTransition: TransitionState = "none";
   private onChangeHooked: boolean = false;
+  private editorActionsAvailable: boolean | null = null;
+  private cursorMarkerProbe: (() => boolean) | null;
+  private visualPaintAvailable = true;
+  private readonly labelPosition: LabelPosition;
   private readonly labelColorizers: ModeColorizers | null;
   private readonly borderColorizers: ModeColorizers | null;
   private readonly offBorderColor: ((s: string) => string) | null;
@@ -542,12 +353,23 @@ export class ModalEditor extends CustomEditor {
   // Reverse-video transform used by the label, so its defer-to-host branch
   // matches the label's usual background-block styling.
   private labelTransform: ((s: string) => string) | null = null;
+  private readonly selectionColorizer: (s: string) => string;
   private readonly cursorShapeRuntime: CursorShapeRuntime | null;
   private lastCursorShapeSequence: CursorShapeSequence | null = null;
-  private lastLineCache = { l: "", w: 0, label: "", result: "" };
   // Fullscreen Pi supplies these methods on its TUI. Uncounted gg/G use them
   // only while the prompt is empty or whitespace-only.
   private readonly transcriptViewport: TranscriptViewport;
+  private cursorShapeSettings: CursorShapeSettings =
+    DEFAULT_CURSOR_SHAPE_SETTINGS;
+  private lastLineCache = {
+    l: "",
+    w: 0,
+    raw: "",
+    label: "",
+    result: "",
+    top: { label: "", before: "", after: "" },
+    tail: { l: "", w: 0, result: "" },
+  };
 
   private unnamedRegister: string = "";
   private preferRegisterForPut = false;
@@ -584,21 +406,31 @@ export class ModalEditor extends CustomEditor {
   private pendingAsyncDispatches: number = 0;
   private restoreLatestDispatchStateFn: (() => void) | null = null;
 
+  private readonly cursorMotionForInput: ReturnType<
+    typeof createCursorBindingResolver
+  >;
+
   constructor(
     tui: CustomEditorConstructorArgs[0],
     theme: CustomEditorConstructorArgs[1],
-    kb: CustomEditorConstructorArgs[2],
+    private readonly appKeybindings: CustomEditorConstructorArgs[2],
     opts?: ModalEditorOptions,
   ) {
-    super(tui, theme, kb);
+    super(tui, theme, appKeybindings);
+    this.cursorMotionForInput = createCursorBindingResolver(appKeybindings);
+    const kb = appKeybindings;
+    this.cursorMarkerProbe = () => probePiEditorCursor(tui, theme, kb);
     this.transcriptViewport = getRuntimeInternals<TranscriptViewport>(tui);
     this.cursorShapeRuntime = getCursorShapeRuntime(tui);
+    this.labelPosition = opts?.labelPosition ?? "bottom-right";
     this.labelColorizers = opts?.labelColorizers ?? null;
     this.borderColorizers = opts?.borderColorizers ?? null;
     this.offBorderColor = opts?.offBorderColor ?? null;
     this.borderSync = opts?.borderSync ?? null;
     this.labelSync = opts?.labelSync ?? null;
     this.labelTransform = opts?.labelTransform ?? null;
+    this.selectionColorizer =
+      opts?.selectionColorizer ?? ((s) => `\x1b[7m${s}\x1b[27m`);
     this.installModeBorderColorizer();
   }
 
@@ -639,6 +471,13 @@ export class ModalEditor extends CustomEditor {
   setCommandNamesFn(fn: () => ReadonlySet<string>): void {
     this.commandNamesFn = fn;
   }
+  setCursorShapeSettings(settings: CursorShapeSettings): void {
+    this.cursorShapeSettings = { ...settings };
+  }
+  setHistoryNavigation(enabled: boolean): void {
+    this.historyNavigation = enabled;
+  }
+
   setExCommandSettings(settings: ExCommandSettings): void {
     this.exCommandSettings = settings;
   }
@@ -753,7 +592,10 @@ export class ModalEditor extends CustomEditor {
     // sessions even though direct editor tests pass. Reclassify on every host
     // assignment so a thinking-level cycle off -> on -> off is honored.
     Object.defineProperty(this, "borderColor", {
-      get: () => resolvedBorderColor,
+      get: () =>
+        this.editorActionsAvailable === false && this.borderBase
+          ? this.borderBase
+          : resolvedBorderColor,
       set: (next: unknown) => {
         if (typeof next === "function") {
           this.borderBase = next as (s: string) => string;
@@ -784,6 +626,7 @@ export class ModalEditor extends CustomEditor {
   }
 
   override setText(text: string): void {
+    this.displayWantedColumn = null;
     this.discardUndoWindow();
     this.clearRedoStack();
     this.clearRepeatState();
@@ -905,7 +748,7 @@ export class ModalEditor extends CustomEditor {
       let changed = false;
       this.withTransition("undo", () => {
         const beforeUndo = this.captureSnapshot();
-        super.handleInput(CTRL_UNDERSCORE);
+        runPiEditorAction(this, "undo");
         const afterUndo = this.captureSnapshot();
 
         if (this.snapshotChanged(beforeUndo, afterUndo)) {
@@ -958,6 +801,7 @@ export class ModalEditor extends CustomEditor {
       originalOnChange?.(text);
       this.promptHasNonWhitespace = text.trim().length > 0;
       this.bufferChangeVersion++;
+      this.displayWantedColumn = null;
       this.centralInvalidationCheck();
     };
 
@@ -975,6 +819,7 @@ export class ModalEditor extends CustomEditor {
       this.pendingMotion !== null ||
       this.pendingTextObject !== null ||
       this.pendingOperator !== null ||
+      this.pendingZ ||
       this.pendingG ||
       this.pendingReplace
     );
@@ -1380,12 +1225,16 @@ export class ModalEditor extends CustomEditor {
     editor.state.cursorLine = postCursorLine;
     editor.state.cursorCol = postCursorCol;
     editor.preferredVisualCol = postPreferredCol;
+    // Match Pi's edits and replaceTextInBuffer: only a real mutation ends recall.
+    editor.historyIndex = -1;
+    editor.lastAction = null;
 
     editor.onChange?.(this.getText());
     editor.tui?.requestRender?.();
   }
 
   private startPendingExCommand(): void {
+    this.exHistory.reset();
     this.pendingExCommand = ":";
     this.endBracketedPasteInExCommand();
   }
@@ -1396,6 +1245,7 @@ export class ModalEditor extends CustomEditor {
       this.pendingEscWhileAcceptingBracketedPasteInExCommand;
 
     this.pendingExCommand = null;
+    this.exHistory.reset();
     this.endBracketedPasteInExCommand();
 
     if (shouldDiscardBracketedPasteTail) {
@@ -1404,16 +1254,17 @@ export class ModalEditor extends CustomEditor {
     }
   }
 
-  private clearPendingState(): void {
+  private clearPendingState(clearEx = true): void {
     this.pendingMotion = null;
     this.pendingTextObject = null;
     this.pendingOperator = null;
     this.prefixCount = "";
     this.operatorCount = "";
+    this.pendingZ = false;
     this.pendingG = false;
     this.pendingGCount = "";
     this.pendingReplace = false;
-    this.clearPendingExCommand();
+    if (clearEx) this.clearPendingExCommand();
   }
 
   private endBracketedPasteInExCommand(): void {
@@ -1505,32 +1356,6 @@ export class ModalEditor extends CustomEditor {
     }
   }
 
-  /**
-   * Cmd+V reaches the terminal as a bracketed-paste stream. Let the host
-   * editor consume it atomically so Normal-mode clipboard paste behaves like
-   * Pi's normal editor. The tail tracks a split closing marker without
-   * retaining or forwarding any paste text twice.
-   */
-  private acceptBracketedPasteInNormalMode(data: string): boolean {
-    const chunk = this.bracketedPasteEndTailInNormalMode + data;
-
-    if (!this.acceptingBracketedPasteInNormalMode) {
-      if (!chunk.includes(BRACKETED_PASTE_START)) return false;
-      this.acceptingBracketedPasteInNormalMode = true;
-    }
-
-    if (chunk.includes(BRACKETED_PASTE_END)) {
-      this.acceptingBracketedPasteInNormalMode = false;
-      this.bracketedPasteEndTailInNormalMode = "";
-    } else {
-      this.bracketedPasteEndTailInNormalMode = chunk.slice(
-        -(BRACKETED_PASTE_END.length - 1),
-      );
-    }
-
-    return true;
-  }
-
   private stripBracketedPasteInNormalMode(data: string): {
     filtered: string | null;
     stripped: boolean;
@@ -1573,7 +1398,31 @@ export class ModalEditor extends CustomEditor {
     }
   }
 
+  preflightHost(): boolean {
+    // Validate before input or paint without touching editing state. A changed
+    // private action contract need not break the host's public input path.
+    if (this.editorActionsAvailable === null) {
+      const error = getPiEditorCompatibilityError(this);
+      this.editorActionsAvailable = error === null;
+      const probe = this.cursorMarkerProbe;
+      this.cursorMarkerProbe = null;
+      if (error) {
+        this.notifyFn(`${error}; using the stock Pi editor without Vim mode.`);
+      } else if (probe && !probe()) {
+        this.visualPaintAvailable = false;
+        this.notifyFn(
+          "Pi cursor marker compatibility error; Visual highlighting disabled. Vim editing remains enabled.",
+        );
+      }
+    }
+    return this.editorActionsAvailable;
+  }
+
   handleInput(data: string): void {
+    if (!this.preflightHost()) {
+      super.handleInput(data);
+      return;
+    }
     try {
       this.handleInputCore(data);
     } finally {
@@ -1583,54 +1432,17 @@ export class ModalEditor extends CustomEditor {
 
   private handleInputCore(data: string): void {
     this.ensureOnChangeHook();
-
+    const exPaste =
+      this.pendingExCommand !== null &&
+      (this.acceptingBracketedPasteInExCommand ||
+        data.includes(BRACKETED_PASTE_START));
     if (this.pendingExCommand !== null) {
       const normalized = this.normalizePendingExCommandInput(data);
       if (normalized === null) return;
       data = normalized;
-    } else if (
-      this.mode === "normal" &&
-      this.pendingMotion === null &&
-      this.pendingTextObject === null &&
-      this.pendingOperator === null &&
-      !this.pendingReplace &&
-      this.prefixCount.length === 0 &&
-      !this.pendingG &&
-      this.acceptBracketedPasteInNormalMode(data)
-    ) {
-      if (
-        this.pendingEscWhileAcceptingBracketedPasteInNormalMode &&
-        isEscapeLikeInput(data)
-      ) {
-        this.pendingEscWhileAcceptingBracketedPasteInNormalMode = false;
-        this.acceptingBracketedPasteInNormalMode = false;
-        this.bracketedPasteEndTailInNormalMode = "";
-        this.clearUnderlyingPasteStateIfActive();
-        this.clearPendingState();
-        this.cancelRepeatableCommand();
-        return;
-      }
-
-      if (this.pendingEscWhileAcceptingBracketedPasteInNormalMode) {
-        data = `\x1b${data}`;
-        this.pendingEscWhileAcceptingBracketedPasteInNormalMode = false;
-      } else if (isEscapeLikeInput(data)) {
-        this.pendingEscWhileAcceptingBracketedPasteInNormalMode = true;
-        return;
-      }
-
-      const end = data.indexOf(BRACKETED_PASTE_END);
-      const pasteInput =
-        end === -1 ? data : data.slice(0, end + BRACKETED_PASTE_END.length);
-      const trailingInput =
-        end === -1 ? "" : data.slice(end + BRACKETED_PASTE_END.length);
-
-      this.cancelRepeatableCommand();
-      super.handleInput(pasteInput);
-      if (trailingInput) this.handleInputCore(trailingInput);
-      return;
     } else if (this.mode !== "insert") {
       if (this.discardingBracketedPasteInNormalMode) {
+        this.displayWantedColumn = null;
         if (isEscapeLikeInput(data)) {
           if (this.pendingEscWhileDiscardingBracketedPasteInNormalMode) {
             this.pendingEscWhileDiscardingBracketedPasteInNormalMode = false;
@@ -1662,11 +1474,63 @@ export class ModalEditor extends CustomEditor {
 
       const { filtered, stripped } = this.stripBracketedPasteInNormalMode(data);
       if (stripped) {
+        this.displayWantedColumn = null;
         this.clearPendingState();
         this.cancelRepeatableCommand();
       }
       if (filtered === null) return;
       data = filtered;
+    }
+
+    const shortcutInput = data;
+    const vimHistoryControl =
+      data === CTRL_R ||
+      data === CTRL_UNDERSCORE ||
+      (data.startsWith("\x1b[") &&
+        (matchesKey(data, "ctrl+r") || matchesKey(data, "ctrl+_")));
+    // Cursor bindings own motion input, even when Pi also retains an app's
+    // default on that key. Literal arguments and EX are not motion contexts.
+    // Record canonical hjkl so dot neither re-reads bindings nor re-translates
+    // a printable alias. Insert, paste, Escape and Vim undo/redo stay untouched.
+    const scrollKey =
+      this.mode !== "insert" && this.pendingExCommand === null
+        ? (["d", "u", "f", "b"] as const).find((key) =>
+            matchesKey(data, `ctrl+${key}`),
+          )
+        : undefined;
+    const cursorMotion =
+      !scrollKey &&
+      this.mode !== "insert" &&
+      this.pendingExCommand === null &&
+      !vimHistoryControl &&
+      !isEscapeLikeInput(data)
+        ? this.replayingRepeat
+          ? ["h", "j", "k", "l"].includes(data)
+            ? data
+            : undefined
+          : this.cursorMotionForInput(data)
+        : undefined;
+    if (
+      cursorMotion &&
+      !this.pendingMotion &&
+      !this.pendingReplace &&
+      !this.pendingTextObject &&
+      !this.pendingZ
+    )
+      data = cursorMotion;
+
+    if (
+      this.displayWantedColumn !== null &&
+      !scrollKey &&
+      data !== "g" &&
+      !["v", "V", "d", "c", "y"].includes(data) &&
+      !(
+        isDigit(data) &&
+        (data !== "0" || this.hasPendingCount() || this.pendingG)
+      ) &&
+      !(this.pendingG && (data === "j" || data === "k"))
+    ) {
+      this.displayWantedColumn = null;
     }
 
     this.prepareRepeatRecordingForInput(data);
@@ -1678,11 +1542,11 @@ export class ModalEditor extends CustomEditor {
 
       if ("insert" === this.mode) {
         if (matchesKey(data, Key.shiftAlt("a")) || data === "\x1bA") {
-          super.handleInput(CTRL_E);
+          runPiEditorAction(this, "moveToLineEnd");
           return;
         }
         if (matchesKey(data, Key.shiftAlt("i")) || data === "\x1bI") {
-          super.handleInput(CTRL_A);
+          runPiEditorAction(this, "moveToLineStart");
           return;
         }
         if (matchesKey(data, Key.alt("o")) || data === "\x1bo") {
@@ -1694,6 +1558,67 @@ export class ModalEditor extends CustomEditor {
           return;
         }
         super.handleInput(data);
+        return;
+      }
+
+      // EX is a modal text field: its history keys beat even app bindings.
+      // Pasted controls are data, not history navigation.
+      if (
+        this.pendingExCommand !== null &&
+        !exPaste &&
+        this.handlePendingExHistoryControl(data)
+      ) {
+        return;
+      }
+
+      // Other app callbacks keep their bindings in every mode. Never hand their
+      // key to the host's editor fallback (exit/history bindings can edit).
+      // Paste payload is data, and Vim's undo/redo controls retain ownership.
+      if (
+        !cursorMotion &&
+        !exPaste &&
+        !vimHistoryControl &&
+        this.handleAppAction(data, scrollKey !== undefined)
+      ) {
+        return;
+      }
+
+      // Offer the original chord, not its canonical cursor alias. A claimed
+      // host shortcut beats Normal scrolling/motions; a miss changes nothing.
+      // DEL is legacy Backspace. Admitted app chords already probe once above.
+      if (
+        (shortcutInput.charCodeAt(0) < 32 || shortcutInput === "\x7f") &&
+        this.mode === "normal" &&
+        this.pendingExCommand === null &&
+        !exPaste &&
+        !vimHistoryControl &&
+        !this.appKeybindings.matches(shortcutInput, "tui.input.submit") &&
+        this.onExtensionShortcut?.(shortcutInput)
+      ) {
+        this.displayWantedColumn = null;
+        this.clearPendingState();
+        this.cancelRepeatableCommand();
+        return;
+      }
+
+      if (scrollKey) {
+        // Scrolling is a cursor command, not an operator/literal/g suffix.
+        if (
+          this.pendingOperator ||
+          this.pendingMotion ||
+          this.pendingReplace ||
+          this.pendingTextObject ||
+          this.pendingG ||
+          this.pendingZ
+        ) {
+          this.clearPendingState();
+          this.cancelRepeatableCommand();
+        } else {
+          this.executeDisplayLineMotion(
+            scrollKey === "d" || scrollKey === "f" ? "j" : "k",
+            scrollKey === "d" || scrollKey === "u" ? "half" : "full",
+          );
+        }
         return;
       }
 
@@ -1748,6 +1673,25 @@ export class ModalEditor extends CustomEditor {
         return;
       }
 
+      if (this.pendingOperator && (this.pendingG || data === "g")) {
+        if (!this.pendingG) {
+          this.pendingG = true;
+        } else {
+          this.pendingG = false;
+          if (data === "j" || data === "k") {
+            this.executeDisplayLineMotion(data);
+          } else {
+            this.cancelPendingOperator();
+          }
+        }
+        return;
+      }
+
+      if (this.pendingOperator && data === "h") {
+        this.executeLeftOperator();
+        return;
+      }
+
       if (this.pendingOperator === "d") {
         this.handlePendingDelete(data);
         return;
@@ -1790,9 +1734,60 @@ export class ModalEditor extends CustomEditor {
     }
   }
 
+  private handleAppAction(data: string, scrolling = false): boolean {
+    const kb = this.appKeybindings;
+    // Scroll keys never exit Normal/Visual, even on an empty prompt. Other
+    // registered app chords sharing the key still take precedence over motion.
+    let action: Parameters<CustomEditor["onAction"]>[0] | undefined;
+    for (const special of [
+      "app.clipboard.pasteImage",
+      "app.interrupt",
+      "app.exit",
+      "app.suspend",
+    ] as const) {
+      if (special === "app.exit" && scrolling) continue;
+      if (kb.matches(data, special)) {
+        action = special;
+        break;
+      }
+    }
+    if (!action) {
+      for (const registered of this.actionHandlers.keys()) {
+        if (registered === "app.exit" && scrolling) continue;
+        if (registered.startsWith("app.") && kb.matches(data, registered)) {
+          action = registered;
+          break;
+        }
+      }
+    }
+    if (!action) return false;
+
+    this.displayWantedColumn = null;
+    this.clearPendingState(
+      action === "app.interrupt" || action === "app.clear",
+    );
+    this.cancelRepeatableCommand();
+    // Keep CustomEditor's extension precedence and dynamic special callbacks,
+    // but do not fall through to readline editing or explicit history bindings.
+    if (this.onExtensionShortcut?.(data)) return true;
+    if (action === "app.interrupt") {
+      if (!this.isShowingAutocomplete())
+        (this.onEscape ?? this.actionHandlers.get(action))?.();
+    } else if (action === "app.exit") {
+      if (this.getText().length === 0)
+        (this.onCtrlD ?? this.actionHandlers.get(action))?.();
+    } else if (action === "app.clipboard.pasteImage") {
+      this.onPasteImage?.();
+    } else {
+      this.actionHandlers.get(action)?.();
+    }
+    return true;
+  }
+
   private handleEscape(): void {
     if (this.pendingExCommand !== null) {
       this.clearPendingExCommand();
+      this.handleAppAction("\x1b");
       return;
     }
 
@@ -1802,6 +1797,7 @@ export class ModalEditor extends CustomEditor {
       this.pendingOperator ||
       this.prefixCount ||
       this.operatorCount ||
+      this.pendingZ ||
       this.pendingG ||
       this.pendingGCount ||
       this.pendingReplace
@@ -1827,6 +1823,26 @@ export class ModalEditor extends CustomEditor {
     }
   }
 
+  private handlePendingExHistoryControl(data: string): boolean {
+    if (matchesKey(data, "ctrl+p")) {
+      this.pendingExCommand = `:${this.exHistory.older()}`;
+    } else if (matchesKey(data, "ctrl+n")) {
+      this.pendingExCommand = `:${this.exHistory.newer()}`;
+    } else if (matchesKey(data, "up")) {
+      this.pendingExCommand = `:${this.exHistory.older(true)}`;
+    } else if (matchesKey(data, "down")) {
+      this.pendingExCommand = `:${this.exHistory.newer(true)}`;
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  private appendPendingExCommand(text: string): void {
+    this.pendingExCommand = (this.pendingExCommand ?? ":") + text;
+    this.exHistory.reset(this.pendingExCommand.slice(1));
+  }
+
   private deleteLastPendingExCommandGrapheme(): void {
     const current = this.pendingExCommand ?? "";
     const graphemes = getLineGraphemes(current);
@@ -1843,6 +1859,7 @@ export class ModalEditor extends CustomEditor {
     }
 
     this.pendingExCommand = current.slice(0, previousGrapheme.end);
+    this.exHistory.reset(this.pendingExCommand.slice(1));
   }
 
   private handlePendingExCommandControlChunk(data: string): boolean {
@@ -1858,7 +1875,7 @@ export class ModalEditor extends CustomEditor {
     let printable = "";
     const flushPrintable = () => {
       if (!printable) return;
-      this.pendingExCommand += printable;
+      this.appendPendingExCommand(printable);
       printable = "";
     };
 
@@ -1907,12 +1924,11 @@ export class ModalEditor extends CustomEditor {
     }
 
     if (!isPrintableChunk(data)) {
-      this.clearPendingExCommand();
-      this.handleInput(data);
+      // EX owns unsupported controls: do not close or redispatch as Normal input.
       return;
     }
 
-    this.pendingExCommand += data;
+    this.appendPendingExCommand(data);
   }
 
   private hasNonEmptyPrompt(): boolean {
@@ -1940,6 +1956,7 @@ export class ModalEditor extends CustomEditor {
     "co",
     "j",
     "w",
+    "x",
     "r",
     "normal",
     "sort",
@@ -1948,21 +1965,29 @@ export class ModalEditor extends CustomEditor {
     "<",
   ]);
 
+  private quitPrompt(force: boolean, warning: string): void {
+    if (!force && this.hasNonEmptyPrompt()) {
+      this.notifyFn(warning);
+      return;
+    }
+    this.quitFn();
+  }
+
   private submitPendingExCommand(): void {
-    const command = this.pendingExCommand?.slice(1).trim() ?? "";
+    const line = this.pendingExCommand?.slice(1) ?? "";
+    this.exHistory.push(line);
     this.clearPendingExCommand();
+    const command = line.trim();
     if (!command) return;
 
     const force = command.endsWith("!");
     const quitName = force ? command.slice(0, -1) : command;
 
     if (ModalEditor.EX_QUIT_NAMES.has(quitName)) {
-      if (!force && this.hasNonEmptyPrompt()) {
-        this.notifyFn(`Prompt is not empty; use :${command}! to quit anyway`);
-        return;
-      }
-
-      this.quitFn();
+      this.quitPrompt(
+        force,
+        `Prompt is not empty; use :${command}! to quit anyway`,
+      );
       return;
     }
 
@@ -2112,20 +2137,18 @@ export class ModalEditor extends CustomEditor {
     return true;
   }
 
-  private cancelPendingOperator(data: string): void {
+  private cancelPendingOperator(): void {
     this.pendingOperator = null;
     this.prefixCount = "";
     this.operatorCount = "";
     this.cancelRepeatableCommand();
-    if (!isPrintableChunk(data)) {
-      super.handleInput(data);
-    }
+    // Cancelling a Vim prefix consumes its argument, never a host app action.
   }
 
   private handlePendingMotion(data: string): void {
     if (!isPrintableInput(data)) {
       this.pendingMotion = null;
-      this.cancelPendingOperator(data);
+      this.cancelPendingOperator();
       return;
     }
 
@@ -2167,7 +2190,7 @@ export class ModalEditor extends CustomEditor {
     const hasCount = this.hasPendingCount();
 
     if (this.pendingOperator === "y" && hasCount) {
-      this.cancelPendingOperator(data);
+      this.cancelPendingOperator();
       return;
     }
 
@@ -2198,7 +2221,7 @@ export class ModalEditor extends CustomEditor {
     }
 
     if (hasCount) {
-      this.cancelPendingOperator(data);
+      this.cancelPendingOperator();
       return;
     }
 
@@ -2209,7 +2232,7 @@ export class ModalEditor extends CustomEditor {
       data,
     );
     if (!range) {
-      this.cancelPendingOperator(data);
+      this.cancelPendingOperator();
       return;
     }
 
@@ -2264,6 +2287,30 @@ export class ModalEditor extends CustomEditor {
     }
   }
 
+  private executeLeftOperator(): void {
+    const operator = this.pendingOperator;
+    const count = this.takeTotalCount(1);
+    this.pendingOperator = null;
+    const { line, col } = this.getCurrentLineAndCol();
+    const graphemes = getLineGraphemes(line).filter((part) => part.start < col);
+    const startCol = graphemes[Math.max(0, graphemes.length - count)]?.start;
+    if (startCol === undefined) {
+      if (operator === "y") this.writeToRegister("");
+      this.cancelRepeatableCommand();
+      return;
+    }
+    const start = this.getAbsoluteIndex(this.getCursor().line, startCol);
+    const end = this.getAbsoluteIndex(this.getCursor().line, col);
+    if (operator === "y") {
+      this.yankRangeByAbsolute(start, end);
+      this.moveCursorToAbsoluteIndex(start);
+    } else {
+      this.deleteRangeByAbsolute(start, end);
+      if (operator === "c") this.setMode();
+      else this.clampCursorAfterTextObjectDeletion();
+    }
+  }
+
   private handlePendingDelete(data: string): void {
     if (this.opDigit(data)) return;
 
@@ -2291,7 +2338,7 @@ export class ModalEditor extends CustomEditor {
 
     if (data === "G") {
       if (this.prefixCount.length > 0 || this.operatorCount.length > 0) {
-        this.cancelPendingOperator(data);
+        this.cancelPendingOperator();
         return;
       }
 
@@ -2331,7 +2378,7 @@ export class ModalEditor extends CustomEditor {
       !supportsCountedLineEnd &&
       !supportsIgnoredCountMotion
     ) {
-      this.cancelPendingOperator(data);
+      this.cancelPendingOperator();
       return;
     }
 
@@ -2346,7 +2393,7 @@ export class ModalEditor extends CustomEditor {
         this.pendingOperator = null;
         return;
       }
-      this.cancelPendingOperator(data);
+      this.cancelPendingOperator();
       return;
     }
 
@@ -2357,7 +2404,7 @@ export class ModalEditor extends CustomEditor {
       return;
     }
 
-    this.cancelPendingOperator(data);
+    this.cancelPendingOperator();
   }
 
   private handlePendingChange(data: string): void {
@@ -2370,7 +2417,7 @@ export class ModalEditor extends CustomEditor {
 
     if (data === "c") {
       if (this.prefixCount.length > 0 || this.operatorCount.length > 0) {
-        this.cancelPendingOperator(data);
+        this.cancelPendingOperator();
         return;
       }
 
@@ -2425,7 +2472,7 @@ export class ModalEditor extends CustomEditor {
       !supportsCountedLineEnd &&
       !supportsIgnoredCountMotion
     ) {
-      this.cancelPendingOperator(data);
+      this.cancelPendingOperator();
       return;
     }
 
@@ -2441,7 +2488,7 @@ export class ModalEditor extends CustomEditor {
         this.setMode();
         return;
       }
-      this.cancelPendingOperator(data);
+      this.cancelPendingOperator();
       return;
     }
 
@@ -2455,7 +2502,7 @@ export class ModalEditor extends CustomEditor {
       return;
     }
 
-    this.cancelPendingOperator(data);
+    this.cancelPendingOperator();
   }
 
   private enterVisualMode(mode: VisualMode): void {
@@ -2685,6 +2732,19 @@ export class ModalEditor extends CustomEditor {
   }
 
   private handleNormalMode(data: string): void {
+    const hadCount = this.prefixCount.length > 0;
+    if (this.pendingZ) {
+      this.clearPendingState();
+      if (data === "Z" || data === "Q") {
+        this.quitPrompt(
+          data === "Q",
+          "Prompt is not empty; use ZQ or :q! to quit anyway",
+        );
+      }
+      // Like Vim's invalid Z suffix, consume the key without executing it.
+      return;
+    }
+
     if (this.pendingG) {
       if (isDigit(data)) {
         this.pendingGCount += data;
@@ -2696,8 +2756,14 @@ export class ModalEditor extends CustomEditor {
       this.pendingGCount = "";
 
       if (!hadGCount) {
+        if (data === "j" || data === "k") {
+          this.executeDisplayLineMotion(data);
+          return;
+        }
+
         if (data === "g") {
           const hasPrefixCount = this.prefixCount.length > 0;
+          this.displayWantedColumn = null;
           const count = this.takeTotalCount(1);
           if (
             !hasPrefixCount &&
@@ -2737,6 +2803,12 @@ export class ModalEditor extends CustomEditor {
       }
 
       this.clearPendingState();
+      return;
+    }
+
+    if (data === "Z" && this.mode === "normal") {
+      this.clearPendingState(); // Quit aliases never carry a count.
+      this.pendingZ = true;
       return;
     }
 
@@ -3019,22 +3091,25 @@ export class ModalEditor extends CustomEditor {
     }
 
     if (isPrintableChunk(data)) return;
-    super.handleInput(data);
+    // App actions were resolved above; never forward unsupported editor keys.
+    // Idle Normal submission remains an explicit exception, not a count suffix.
+    if (!hadCount && this.mode === "normal" && this.isSubmitEnterInput(data)) {
+      super.handleInput(data);
+    }
   }
 
   private openLineBelow(): void {
-    super.handleInput(CTRL_E);
-    super.handleInput(NEWLINE);
+    runPiEditorAction(this, "moveToLineEnd");
+    runPiEditorAction(this, "addNewLine");
   }
 
   private openLineAbove(): void {
-    super.handleInput(CTRL_A);
-    super.handleInput(NEWLINE);
-    super.handleInput(ESC_UP);
+    runPiEditorAction(this, "moveToLineStart");
+    runPiEditorAction(this, "addNewLine");
+    runPiEditorAction(this, "moveCursor", -1, 0);
   }
 
   private handleMappedKey(key: string): void {
-    const seq = NORMAL_KEYS[key];
     switch (key) {
       case "i":
         this.setMode();
@@ -3042,18 +3117,19 @@ export class ModalEditor extends CustomEditor {
       case "a":
         this.setMode();
         if (!this.isCursorAtOrPastEol()) {
-          super.handleInput(ESC_RIGHT);
+          runPiEditorAction(this, "moveCursor", 0, 1);
         }
         break;
       case "A":
         this.setMode();
-        super.handleInput(CTRL_E);
+        runPiEditorAction(this, "moveToLineEnd");
         break;
       case "I":
         this.setMode();
         this.moveCursorToFirstNonWhitespace();
         break;
       case "$": {
+        this.displayWantedColumn = Number.POSITIVE_INFINITY;
         const { line } = this.getCurrentLineAndCol();
         if (isVisualMode(this.mode)) {
           this.moveCursorToCol(line.length);
@@ -3096,14 +3172,51 @@ export class ModalEditor extends CustomEditor {
         this.cutCharsBeforeCursor();
         break;
       case "j":
-        this.moveCursorVertically(1);
+      case "k": {
+        const direction = key === "j" ? 1 : -1;
+        if (!this.tryNavigatePromptHistory(direction)) {
+          this.moveCursorVertically(direction);
+        }
         break;
-      case "k":
-        this.moveCursorVertically(-1);
-        break;
-      default:
-        if (seq) super.handleInput(seq);
+      }
+      default: {
+        const action = NORMAL_KEYS[key];
+        if (action) runPiEditorAction(this, ...action);
+      }
     }
+  }
+
+  /** Mapped j/k only; operators/counts use their buffer-local dispatch. */
+  private tryNavigatePromptHistory(direction: -1 | 1): boolean {
+    if (
+      !this.historyNavigation ||
+      this.mode !== "normal" ||
+      this.replayingRepeat ||
+      this.hasPendingCount()
+    ) {
+      return false;
+    }
+
+    const editor = this as unknown as ModalEditorInternals;
+    const index = editor.historyIndex ?? -1;
+    const lines = this.getLines();
+    const atEdge =
+      this.getCursor().line === (direction === -1 ? 0 : lines.length - 1);
+    // Pi >=1.0 saves any draft on entry. Only newer navigation needs an
+    // active browse; edges are logical lines, not wrapped visual rows.
+    if (!atEdge || (index < 0 && direction === 1)) return false;
+
+    // Pi owns the initial undo snapshot. No Vim change/window or dot recording:
+    // u restores the pre-browse draft; onChange invalidates stale redo.
+    runPiEditorAction(this, "navigateHistory", direction);
+    if (editor.historyIndex !== index && editor.historyIndex !== -1) {
+      // Normalize recalled entries only. Returning past newest restores the
+      // host's saved draft cursor; exhausted-history no-ops also leave it alone.
+      this.moveCursorToBufferEnd();
+      runPiEditorAction(this, "moveToLineEnd");
+      this.clampCursorToLastGrapheme();
+    }
+    return true;
   }
 
   private executeCharMotion(
@@ -3182,9 +3295,116 @@ export class ModalEditor extends CustomEditor {
 
     if (this.tryMoveCursorByState(delta)) return;
 
-    const seq = delta > 0 ? ESC_RIGHT : ESC_LEFT;
+    const direction = delta > 0 ? 1 : -1;
     for (let i = 0; i < Math.abs(delta); i++) {
-      super.handleInput(seq);
+      runPiEditorAction(this, "moveCursor", 0, direction);
+    }
+  }
+
+  private executeDisplayLineMotion(
+    direction: "j" | "k",
+    scrolling?: "half" | "full",
+  ): void {
+    let count = this.takeTotalCount(scrolling === "half" ? 0 : 1);
+    const operator = this.pendingOperator;
+    this.pendingOperator = null;
+    const editor = this as unknown as ModalEditorInternals;
+    const lines = this.getLines();
+    const cursor = this.getCursor();
+    let rows: VisualLayoutLine[];
+    if (this.displayLineWidth === null) {
+      // No render yet: one row per logical line, never host prompt history.
+      rows = lines.map((line, logicalLine) => ({
+        logicalLine,
+        startCol: 0,
+        length: line.length,
+      }));
+    } else {
+      try {
+        if (typeof editor.buildVisualLineMap !== "function") {
+          throw new Error("Wrapped-line map unavailable");
+        }
+        rows = editor.buildVisualLineMap(this.displayLineWidth);
+      } catch {
+        this.notifyFn("Pi display-line layout unavailable; motion cancelled.");
+        this.cancelRepeatableCommand();
+        return;
+      }
+    }
+    if (scrolling && Array.isArray(rows)) {
+      const page = this.displayPageRows ?? rows.length;
+      if (scrolling === "half") {
+        if (count > 0) this.halfPageRows = count;
+        count = this.halfPageRows ?? Math.max(1, Math.ceil(page / 2));
+      } else {
+        count *= Math.max(1, page - 2);
+      }
+    }
+    const target = Array.isArray(rows)
+      ? findDisplayLineTarget(
+          lines,
+          rows,
+          cursor,
+          direction === "j" ? count : -count,
+          this.displayWantedColumn,
+          isVisualMode(this.mode),
+          editor.preferredVisualCol ?? cursor.col,
+        )
+      : null;
+    if (!target) {
+      this.notifyFn("Pi display-line layout invalid; motion cancelled.");
+      this.cancelRepeatableCommand();
+      return;
+    }
+    if (target.line === cursor.line && target.col === cursor.col) {
+      this.cancelRepeatableCommand();
+      return;
+    }
+    if (!operator) {
+      this.moveCursorToAbsoluteIndex(
+        this.getAbsoluteIndex(target.line, target.col),
+      );
+      this.displayWantedColumn = target.wantedColumn;
+      return;
+    }
+
+    this.displayWantedColumn = null;
+    const { start, end } = orderVisualEndpoints(cursor, target);
+    const startAbs = this.getAbsoluteIndex(start.line, start.col);
+    let endAbs = this.getAbsoluteIndex(end.line, end.col);
+    // Vim's exclusive-motion exception: at column zero of a later logical
+    // line, exclude its preceding newline, or use whole lines when starting
+    // at/before the first nonblank. A wrapped row start is not a logical BOL.
+    if (end.line > start.line && end.col === 0) {
+      if (start.col <= findFirstNonWhitespaceColumn(lines[start.line] ?? "")) {
+        if (operator === "d") {
+          this.deleteLineRange(start.line, end.line - 1);
+        } else if (operator === "c") {
+          this.writeToRegister(
+            this.getLinewisePayload(start.line, end.line - 1),
+          );
+          this.replaceTextInBuffer(
+            [...lines.slice(0, start.line), "", ...lines.slice(end.line)].join(
+              "\n",
+            ),
+            this.getAbsoluteIndex(start.line, 0),
+          );
+          this.setMode();
+        } else {
+          this.yankLineRange(start.line, end.line - 1);
+          this.moveCursorToAbsoluteIndex(startAbs);
+        }
+        return;
+      }
+      endAbs--;
+    }
+    if (operator === "y") {
+      this.yankRangeByAbsolute(startAbs, endAbs);
+      this.moveCursorToAbsoluteIndex(startAbs);
+    } else {
+      this.deleteRangeByAbsolute(startAbs, endAbs);
+      if (operator === "c") this.setMode();
+      else this.clampCursorAfterTextObjectDeletion();
     }
   }
 
@@ -3200,9 +3420,9 @@ export class ModalEditor extends CustomEditor {
 
     const state = editor.state;
     if (!state || !Array.isArray(state.lines) || state.lines.length === 0) {
-      const seq = delta > 0 ? ESC_DOWN : ESC_UP;
+      const direction = delta > 0 ? 1 : -1;
       for (let i = 0; i < Math.abs(delta); i++) {
-        super.handleInput(seq);
+        runPiEditorAction(this, "moveCursor", direction, 0);
       }
       return;
     }
@@ -3269,7 +3489,7 @@ export class ModalEditor extends CustomEditor {
 
     const state = editor.state;
     if (!state || !Array.isArray(state.lines) || state.lines.length === 0) {
-      super.handleInput(CTRL_A);
+      runPiEditorAction(this, "moveToLineStart");
       return;
     }
 
@@ -3793,7 +4013,7 @@ export class ModalEditor extends CustomEditor {
       col < line.length ? line.slice(col) : hasNextLine ? "\n" : "";
 
     if (deleted !== "") this.writeToRegister(deleted);
-    super.handleInput(CTRL_K);
+    runPiEditorAction(this, "deleteToEndOfLine");
   }
 
   private cutCurrentLineContent(): void {
@@ -3805,8 +4025,8 @@ export class ModalEditor extends CustomEditor {
     const deleted = line.length > 0 ? line : hasNextLine ? "\n" : "";
 
     this.writeToRegister(deleted);
-    super.handleInput(CTRL_A);
-    super.handleInput(CTRL_K);
+    runPiEditorAction(this, "moveToLineStart");
+    runPiEditorAction(this, "deleteToEndOfLine");
   }
 
   private cutLine(): void {
@@ -3875,7 +4095,7 @@ export class ModalEditor extends CustomEditor {
       const newText = text.slice(0, startAbs) + text.slice(endAbs);
       this.replaceTextInBuffer(newText, startAbs);
 
-      super.handleInput(CTRL_A);
+      runPiEditorAction(this, "moveToLineStart");
     }
   }
 
@@ -4097,7 +4317,7 @@ export class ModalEditor extends CustomEditor {
 
     if (data === "G") {
       if (this.prefixCount.length > 0 || this.operatorCount.length > 0) {
-        this.cancelPendingOperator(data);
+        this.cancelPendingOperator();
         return;
       }
 
@@ -4124,14 +4344,14 @@ export class ModalEditor extends CustomEditor {
     }
 
     if (this.hasPendingCount()) {
-      this.cancelPendingOperator(data);
+      this.cancelPendingOperator();
       return;
     }
 
     if (this.yankWithMotion(data)) {
       this.pendingOperator = null;
     } else {
-      this.cancelPendingOperator(data); // cancel on unrecognised motion
+      this.cancelPendingOperator(); // cancel on unrecognised motion
     }
   }
 
@@ -4346,14 +4566,31 @@ export class ModalEditor extends CustomEditor {
     }
   }
 
+  private getSafePutText(): string {
+    // Programmatic insertion bypasses Pi's input/paste filtering. Never let
+    // clipboard or register controls reach terminal rendering. Match Pi's
+    // newline/tab normalization, but also exclude DEL and C1 controls.
+    const text = this.getPasteRegisterText()
+      .replace(/\r\n?/g, "\n")
+      .replace(/\t/g, "    ");
+    let safe = "";
+    for (const char of text) {
+      const code = char.charCodeAt(0);
+      if (code === 10 || (code >= 32 && (code < 127 || code > 159))) {
+        safe += char;
+      }
+    }
+    return safe;
+  }
+
   private moveCursorToPreviousGraphemeStart(): void {
     const cursor = this.getCursor();
     const line = this.getLines()[cursor.line] ?? "";
     const col = Math.max(0, Math.min(cursor.col, line.length));
     if (col <= 0) return;
 
-    const range = this.getGraphemeRangeAtCol(line, col - 1, 1);
-    if (range) this.moveCursorToCol(range.start);
+    const start = getGraphemeStartAtOffset(line, col - 1);
+    if (start !== null) this.moveCursorToCol(start);
   }
 
   private moveCursorToLastGraphemeOnLine(): void {
@@ -4364,7 +4601,7 @@ export class ModalEditor extends CustomEditor {
 
   private putAfter(): void {
     const count = this.takeTotalCount(1);
-    const text = this.getPasteRegisterText();
+    const text = this.getSafePutText();
     if (!text) return;
     const safeCount = Math.min(
       count,
@@ -4375,11 +4612,9 @@ export class ModalEditor extends CustomEditor {
       const content = text.slice(0, -1);
       const targetLine = this.getCursor().line + 1;
       for (let i = 0; i < safeCount; i++) {
-        super.handleInput(CTRL_E);
-        super.handleInput(NEWLINE);
-        for (const char of content) {
-          super.handleInput(char === "\n" ? NEWLINE : char);
-        }
+        runPiEditorAction(this, "moveToLineEnd");
+        runPiEditorAction(this, "addNewLine");
+        this.insertRegisterText(content);
       }
       // Vim: line-wise `p` leaves the cursor on the first non-blank of the
       // first inserted line (one line below the original cursor). An
@@ -4390,19 +4625,17 @@ export class ModalEditor extends CustomEditor {
     }
 
     if (!this.isCursorAtOrPastEol()) {
-      super.handleInput(ESC_RIGHT);
+      runPiEditorAction(this, "moveCursor", 0, 1);
     }
     for (let i = 0; i < safeCount; i++) {
-      for (const char of text) {
-        super.handleInput(char === "\n" ? NEWLINE : char);
-      }
+      this.insertRegisterText(text);
     }
     this.moveCursorToPreviousGraphemeStart();
   }
 
   private putBefore(): void {
     const count = this.takeTotalCount(1);
-    const text = this.getPasteRegisterText();
+    const text = this.getSafePutText();
     if (!text) return;
     const safeCount = Math.min(
       count,
@@ -4413,12 +4646,10 @@ export class ModalEditor extends CustomEditor {
       const content = text.slice(0, -1);
       const targetLine = this.getCursor().line;
       for (let i = 0; i < safeCount; i++) {
-        super.handleInput(CTRL_A);
-        super.handleInput(NEWLINE);
-        super.handleInput(ESC_UP);
-        for (const char of content) {
-          super.handleInput(char === "\n" ? NEWLINE : char);
-        }
+        this.moveCursorToLineStart(targetLine);
+        runPiEditorAction(this, "addNewLine");
+        runPiEditorAction(this, "moveCursor", -1, 0);
+        this.insertRegisterText(content);
       }
       // Vim: line-wise `P` leaves the cursor on the first non-blank of the
       // first inserted line (the cursor's original line, since `P` inserts
@@ -4429,11 +4660,16 @@ export class ModalEditor extends CustomEditor {
     }
 
     for (let i = 0; i < safeCount; i++) {
-      for (const char of text) {
-        super.handleInput(char === "\n" ? NEWLINE : char);
-      }
+      this.insertRegisterText(text);
     }
     this.moveCursorToPreviousGraphemeStart();
+  }
+
+  private insertRegisterText(text: string): void {
+    // This is a Vim change, not an external injection: bypass our public
+    // override, which cancels recording and discards the active undo window.
+    // The host snapshots once; that window collapses counted puts as before.
+    super.insertTextAtCursor(text);
   }
 
   private deleteRange(
@@ -4461,18 +4697,28 @@ export class ModalEditor extends CustomEditor {
   }
 
   private getDesiredCursorShapeSequence(): CursorShapeSequence {
-    return "insert" === this.mode && this.pendingExCommand === null
-      ? INSERT_CURSOR_SHAPE
-      : BLOCK_CURSOR_SHAPE;
+    const mode =
+      this.mode === "insert" && this.pendingExCommand === null
+        ? "insert"
+        : "normal";
+    return CURSOR_SHAPE_SEQUENCES[this.cursorShapeSettings[mode]];
   }
 
   private syncCursorShapeForRender(lines: string[]): void {
     if (!this.cursorShapeRuntime) return;
     if (!hasPromptCursorMarker(lines)) return;
 
+    // Pi re-applies its `showHardwareCursor` setting on reload and on settings
+    // changes (applyRuntimeSettings), which resets the hardware cursor pi-vim
+    // relies on for shape control back to its default (off). When that happens
+    // pi falls back to a software block cursor and hides the hardware cursor,
+    // so the thin/thick shape never recovers. Re-assert ownership here so the
+    // next positioning pass re-shows the hardware cursor and we keep shaping.
     if (this.cursorShapeRuntime.getShowHardwareCursor?.() === false) {
+      this.cursorShapeRuntime.setShowHardwareCursor(true);
+      // The hardware cursor was hidden, so the terminal's current DECSCUSR
+      // shape may no longer match our cache; force a fresh write.
       this.lastCursorShapeSequence = null;
-      return;
     }
 
     stripSoftwareCursorWhenHardwareCursorIsUsed(lines);
@@ -4484,125 +4730,177 @@ export class ModalEditor extends CustomEditor {
     this.lastCursorShapeSequence = sequence;
   }
 
-  private getVisualSelectionRanges(): Map<number, VisualSelectionRange> {
-    const ranges = new Map<number, VisualSelectionRange>();
-    const lines = this.getLines();
-    if (!isVisualMode(this.mode) || lines.length === 0) return ranges;
+  private renderVisualSelection(
+    lines: string[],
+    width: number,
+    mode: VisualMode,
+  ): void {
+    if (lines.length < 3) return;
 
-    if (this.mode === "visual-line") {
-      const { startLine, endLine } = getVisualLineRange(
-        this.getVisualAnchor(),
-        this.getCursor(),
-      );
-      for (let line = startLine; line <= endLine; line++) {
-        ranges.set(line, { start: 0, end: lines[line]?.length ?? 0 });
-      }
-      return ranges;
+    const editor = this as unknown as ModalEditorInternals;
+    if (
+      typeof editor.lastWidth !== "number" ||
+      !Number.isInteger(editor.lastWidth) ||
+      editor.lastWidth < 1 ||
+      typeof editor.scrollOffset !== "number" ||
+      !Number.isInteger(editor.scrollOffset) ||
+      editor.scrollOffset < 0 ||
+      typeof editor.buildVisualLineMap !== "function"
+    ) {
+      return;
     }
 
-    const { startAbs, endAbs } = this.getVisualCharwiseRange();
-    let lineStartAbs = 0;
-    for (let line = 0; line < lines.length; line++) {
-      const lineText = lines[line] ?? "";
-      const start = Math.max(0, startAbs - lineStartAbs);
-      const end = Math.min(lineText.length, endAbs - lineStartAbs);
-      if (end > start) ranges.set(line, { start, end });
-      lineStartAbs += lineText.length + 1;
+    let layoutLines: VisualLayoutLine[];
+    try {
+      layoutLines = editor.buildVisualLineMap(editor.lastWidth);
+    } catch {
+      // Optional paint must not break editing if the private host API changes.
+      return;
     }
-    return ranges;
-  }
-
-  private getRenderLayoutLines(width: number): {
-    paddingX: number;
-    lines: RenderLayoutLine[];
-  } {
-    const maxPadding = Math.max(0, Math.floor((width - 1) / 2));
-    const paddingX = Math.min(this.getPaddingX(), maxPadding);
-    const contentWidth = Math.max(1, width - paddingX * 2);
-    const layoutWidth = Math.max(1, contentWidth - (paddingX ? 0 : 1));
-    const layoutLines: RenderLayoutLine[] = [];
-    const editor = getRuntimeInternals<{
-      segment: (text: string, mode: "grapheme") => Intl.SegmentData[];
-    }>(this);
-
-    for (const [logicalLine, line] of this.getLines().entries()) {
-      const chunks =
-        visibleWidth(line) <= layoutWidth
-          ? [{ text: line, startIndex: 0 }]
-          : wrapLineForRenderLayout(
-              line,
-              layoutWidth,
-              editor.segment(line, "grapheme"),
-            );
-      for (const chunk of chunks) {
-        layoutLines.push({
-          logicalLine,
-          startIndex: chunk.startIndex,
-          text: chunk.text,
-        });
-      }
-    }
-
-    return { paddingX, lines: layoutLines };
-  }
-
-  private applyVisualSelectionHighlight(lines: string[], width: number): void {
-    if (!isVisualMode(this.mode)) return;
-
-    const selections = this.getVisualSelectionRanges();
-    if (selections.size === 0) return;
-
-    const layout = this.getRenderLayoutLines(width);
-    const editor = getRuntimeInternals<{ scrollOffset?: number }>(this);
-    const scrollOffset = Math.max(0, editor.scrollOffset ?? 0);
+    if (!Array.isArray(layoutLines)) return;
+    // Mirror of the host editor's own render heuristic (30% of terminal rows,
+    // minimum 5); pi-tui recomputes it per render, so we must too.
     const maxVisibleLines = Math.max(
       5,
       Math.floor(this.tui.terminal.rows * 0.3),
     );
-    const visibleLayoutLines = layout.lines.slice(
-      scrollOffset,
-      scrollOffset + maxVisibleLines,
+    const visibleLines = layoutLines.slice(
+      editor.scrollOffset,
+      editor.scrollOffset + maxVisibleLines,
     );
+    const maxPadding = Math.max(0, Math.floor((width - 1) / 2));
+    const leftPadding = Math.min(this.getPaddingX(), maxPadding);
+    const anchor = this.getVisualAnchor();
+    const cursor = this.getCursor();
+    const bufferLines = this.getLines();
+    // Validate before painting any row, including the reserved border rows.
+    if (
+      visibleLines.length > lines.length - 2 ||
+      visibleLines.some(
+        (line) =>
+          !line ||
+          !Number.isInteger(line.logicalLine) ||
+          line.logicalLine < 0 ||
+          line.logicalLine >= bufferLines.length ||
+          !Number.isInteger(line.startCol) ||
+          line.startCol < 0 ||
+          !Number.isInteger(line.length) ||
+          line.length < 0 ||
+          line.startCol + line.length >
+            (bufferLines[line.logicalLine]?.length ?? 0),
+      )
+    ) {
+      return;
+    }
 
-    for (const [index, layoutLine] of visibleLayoutLines.entries()) {
-      const selection = selections.get(layoutLine.logicalLine);
-      if (!selection) continue;
-
-      const renderedLineIndex = index + 1;
-      if (renderedLineIndex >= lines.length) break;
-      lines[renderedLineIndex] = highlightRenderedLine(
-        lines[renderedLineIndex] ?? "",
+    const range = prepareVisualRenderRange(mode, anchor, cursor, bufferLines);
+    for (let index = 0; index < visibleLines.length; index++) {
+      const layoutLine = visibleLines[index];
+      // Host render output row 0 is the top border; visible text rows start
+      // at index 1.
+      const renderedIndex = index + 1;
+      const renderedLine = lines[renderedIndex];
+      if (!layoutLine || renderedLine === undefined) continue;
+      const span = getVisualRenderSpan(
+        mode,
+        anchor,
+        cursor,
+        bufferLines,
         layoutLine,
-        selection,
-        layout.paddingX,
+        range,
+      );
+      if (!span) continue;
+      lines[renderedIndex] = highlightRenderedTextRange(
+        renderedLine,
+        leftPadding + span.start,
+        leftPadding + span.end,
+        this.selectionColorizer,
       );
     }
   }
 
   render(width: number): string[] {
+    const vim = this.preflightHost();
     const lines = super.render(width);
+    // The host subtracts padding / the reserved cursor cell. Reuse its exact
+    // layout width, not the outer terminal width or its pre-render default.
+    const layoutWidth = (this as unknown as ModalEditorInternals).lastWidth;
+    if (typeof layoutWidth === "number" && layoutWidth > 0) {
+      if (this.displayLineWidth !== layoutWidth)
+        this.displayWantedColumn = null;
+      this.displayLineWidth = layoutWidth;
+    }
+    if (!vim) return lines;
+    // Host output is top border + text rows + bottom border, then optional
+    // completions. Use the same viewport cap/offset as Visual paint, not a
+    // new private seam. Only completions need a map to exclude their rows.
+    let visible = Math.min(
+      lines.length - 2,
+      Math.max(5, Math.floor(this.tui.terminal.rows * 0.3)),
+    );
+    if (this.isShowingAutocomplete()) {
+      const editor = this as unknown as ModalEditorInternals;
+      try {
+        const rows = editor.buildVisualLineMap?.(layoutWidth ?? 1);
+        if (Array.isArray(rows))
+          visible = Math.min(visible, rows.length - (editor.scrollOffset ?? 0));
+      } catch {
+        // Motion validates the optional map and reports incompatibility.
+        visible = 1;
+      }
+    }
+    const pageRows = Math.max(1, visible);
+    // Like Vim's 'scroll', an explicit half-page count lasts until resize.
+    if (this.displayPageRows !== pageRows) this.halfPageRows = null;
+    this.displayPageRows = pageRows;
     this.syncCursorShapeForRender(lines);
-    this.applyVisualSelectionHighlight(lines, width);
+    if (this.visualPaintAvailable && isVisualMode(this.mode)) {
+      this.renderVisualSelection(lines, width, this.mode);
+    }
     if (lines.length === 0) return lines;
 
-    const rawLabel = fitModeLabel(this.getModeLabel(), width);
+    const topLeft = this.labelPosition === "top-left";
+    const row = topLeft ? 0 : lines.length - 1;
+    const line = lines[row] ?? "";
+    const raw = this.getModeLabel();
+    const c = this.lastLineCache;
+    const changed = line !== c.l || width !== c.w || raw !== c.raw;
+    if (topLeft) {
+      // Moving the label must not remove its old last-row width cap: pi-tui
+      // 0.78 can return an oversized lower scroll indicator in narrow panes.
+      const last = lines.length - 1;
+      const tail = lines[last] ?? "";
+      if (tail !== c.tail.l || width !== c.tail.w) {
+        c.tail = {
+          l: tail,
+          w: width,
+          result: truncateToWidth(tail, width, ""),
+        };
+      }
+      lines[last] = c.tail.result;
+      if (changed) c.top = layoutTopModeLabel(line, width, raw);
+    }
+    const rawLabel = topLeft ? c.top.label : fitModeLabel(raw, width);
     const colorize = this.getModeLabelColorizer();
     const label = colorize ? colorize(rawLabel) : rawLabel;
-    const last = lines.length - 1;
-    const lastLine = lines[last];
-    if (lastLine && visibleWidth(lastLine) >= visibleWidth(rawLabel)) {
-      const contentWidth = width - visibleWidth(rawLabel);
-      const c = this.lastLineCache;
-      if (lastLine !== c.l || contentWidth !== c.w || label !== c.label) {
-        c.l = lastLine;
-        c.w = contentWidth;
-        c.label = label;
-        c.result = truncateToWidth(lastLine, contentWidth, "") + label;
+    if (changed || label !== c.label) {
+      c.l = line;
+      c.w = width;
+      c.raw = raw;
+      c.label = label;
+      if (topLeft) {
+        c.result = c.top.label
+          ? c.top.before + label + c.top.after
+          : c.top.before;
+      } else {
+        // Keep the released last-row fallback/truncation byte-for-byte.
+        c.result =
+          line && visibleWidth(line) >= visibleWidth(rawLabel)
+            ? truncateToWidth(line, width - visibleWidth(rawLabel), "") + label
+            : label;
       }
-      lines[last] = c.result;
-    } else {
-      lines[last] = label;
     }
+    lines[row] = c.result;
     return lines;
   }
 
@@ -4628,6 +4926,7 @@ export class ModalEditor extends CustomEditor {
       return pending ? ` ${name} ${pending}_ ` : ` ${name} `;
     }
 
+    if (this.pendingZ) return " NORMAL Z_ ";
     if (this.pendingReplace) {
       return prefixCount
         ? ` ${normalLabel} ${prefixCount}r_ `
@@ -4664,7 +4963,7 @@ export interface PiVimEditorContext {
   hasUI?: boolean;
   ui: {
     theme: unknown;
-    notify: (message: string, type: string) => void;
+    notify: (message: string, type: "warning") => void;
   };
   shutdown: () => void;
 }
@@ -4702,6 +5001,23 @@ export function createPiVimEditorFactory(
     ctx.ui.notify(exCommand.warning, "warning");
   }
 
+  const historyNavigation = resolveHistoryNavigation(
+    piVimSettings.historyNavigation,
+  );
+  if (historyNavigation.warning && ctx.hasUI) {
+    ctx.ui.notify(historyNavigation.warning, "warning");
+  }
+
+  const cursorShape = resolveCursorShapeSettings(piVimSettings.cursorShape);
+  if (cursorShape.warning && ctx.hasUI) {
+    ctx.ui.notify(cursorShape.warning, "warning");
+  }
+
+  const labelPosition = resolveLabelPosition(piVimSettings.labelPosition);
+  if (labelPosition.warning && ctx.hasUI) {
+    ctx.ui.notify(labelPosition.warning, "warning");
+  }
+
   const t = ctx.ui.theme as Theme | null;
   const modeColors = resolveModeColors(piVimSettings.modeColors);
   const reverseVideo = (s: string) => `\x1b[7m${s}\x1b[27m`;
@@ -4718,19 +5034,36 @@ export function createPiVimEditorFactory(
 
   let cursorShapeCleanup: CursorShapeCleanup | null = null;
   const factory: PiVimEditorFactory = (tui, editorTheme, kb) => {
-    cursorShapeCleanup = enableCursorShapeSupport(tui);
     const editor = new ModalEditor(tui, editorTheme, kb, {
+      labelPosition: labelPosition.position,
       labelColorizers,
       borderColorizers,
       borderSync,
       labelSync,
       offBorderColor,
       labelTransform: reverseVideo,
+      selectionColorizer: (s) => {
+        try {
+          if (typeof t?.bg === "function") {
+            const painted = t.bg("selectedBg", s);
+            if (painted !== s && painted !== `\x1b[49m${s}\x1b[49m`)
+              return painted;
+          }
+        } catch {
+          // Custom themes may omit selectedBg. Retry on the next render.
+        }
+        return reverseVideo(s);
+      },
     });
+    editor.setNotifyFn((message) => ctx.ui.notify(message, "warning"));
+    const compatible = editor.preflightHost();
+    cursorShapeCleanup?.();
+    cursorShapeCleanup = compatible ? enableCursorShapeSupport(tui) : null;
     editor.setClipboardMirrorPolicy(clipboardMirrorPolicy.policy);
     editor.setQuitFn(() => ctx.shutdown());
-    editor.setNotifyFn((message) => ctx.ui.notify(message, "warning"));
     editor.setModeChangeFn(modeChangeHandler);
+    editor.setCursorShapeSettings(cursorShape.settings);
+    editor.setHistoryNavigation(historyNavigation.enabled);
     editor.setExCommandSettings(exCommand.settings);
     editor.setCommandNamesFn(
       () =>
@@ -4752,7 +5085,8 @@ export function createPiVimEditorFactory(
   return { factory, cleanup };
 }
 
-export default function () {
+export default function (_pi: ExtensionAPI) {
+  void _pi;
   // pi-vim no longer installs the prompt editor itself. A host extension owns
   // the single `ctx.ui.setEditorComponent` slot and composes pi-vim's
   // ModalEditor via `createPiVimEditorFactory`, so pi-vim cannot fight other
