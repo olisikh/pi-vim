@@ -10,9 +10,10 @@ themselves.
 
 | | |
 | --- | --- |
-| measured | 2026-07-22 |
+| measured | 2026-11-09 |
 | node | v24.15.0 |
-| nvim | NVIM v0.12.4 |
+| pi host | coding-agent 1.4.0 / pi-tui 1.4.0 |
+| nvim | NVIM v0.12.6 |
 | platform | darwin-arm64 |
 | cpu | Apple M2 Pro |
 
@@ -29,20 +30,27 @@ silently-passing tests.
 
 | suite | pass | fail | skip |
 | --- | ---: | ---: | ---: |
+| nvim parity left alias h + nvim parity left alias <C-h> + nvim parity left alias <BS> | 60 | 0 | 0 |
 | nvim parity char-find motions | 18 | 0 | 0 |
+| nvim parity cursor aliases (default) + nvim parity cursor aliases (custom) | 44 | 0 | 0 |
+| nvim parity display-line motions (wrap, 20 text columns) | 69 | 0 | 0 |
 | nvim parity dot repeat | 31 | 0 | 0 |
+| nvim put parity through both Node clipboard backends + nvim parity editor actions with remapped Pi bindings + nvim parity editor actions with disabled Pi bindings | 70 | 0 | 0 |
 | nvim parity single-key edits and replace | 19 | 0 | 2 |
-| nvim parity line, buffer, and vertical motions | 26 | 0 | 6 |
+| nvim parity: EX command-line history | 21 | 0 | 0 |
+| nvim parity line, buffer, and vertical motions | 37 | 0 | 6 |
 | nvim parity linewise operators | 12 | 0 | 5 |
-| nvim parity mode switching | 9 | 0 | 0 |
+| nvim parity Z-prefix cancellation + nvim parity mode switching | 17 | 0 | 0 |
 | nvim parity operators with motions | 41 | 0 | 0 |
-| nvim parity put + nvim parity joins | 18 | 0 | 1 |
+| nvim parity put + nvim parity joins | 23 | 0 | 1 |
+| nvim scroll parity (wrap, fixed width/height, nostartofline) | 56 | 0 | 0 |
 | nvim parity structural motions | 12 | 0 | 4 |
 | nvim parity text objects + nvim parity text object cursor after EOL deletion | 39 | 0 | 0 |
+| nvim parity with visual rendering between inputs | 9 | 0 | 0 |
 | nvim parity visual mode | 76 | 0 | 5 |
 | nvim parity word motions | 12 | 0 | 0 |
 | nvim parity smoke + nvim parity regressions | 8 | 0 | 0 |
-| **total** | **321** | **0** | **23** |
+| **total** | **674** | **0** | **23** |
 
 ### known gaps
 
@@ -93,7 +101,7 @@ knowingly differs from nvim; `README.md` explains the user-visible ones.
 ## unit tests
 
 `npm test` covers the pure modules and `ModalEditor`'s observable behavior:
-**904 pass, 0 fail, 0 skip**.
+**2,853 pass, 0 fail, 0 skip**.
 
 The EX-to-Pi command bridge has no parity suite by design — it is a Pi
 integration surface, not a vim motion, so nvim has nothing to say about it.
@@ -112,15 +120,15 @@ so the last two rows share almost all of their work.
 
 | stage | median | min–max |
 | --- | ---: | ---: |
-| node runtime only | 80.9 ms | 76.5–83.9 ms |
-| Pi host import | 645.4 ms | 635.1–683.6 ms |
-| + pi-vim import | 680.6 ms | 664.9–761.9 ms |
+| node runtime only | 81.8 ms | 79.9–84.9 ms |
+| Pi host import | 1131.2 ms | 727.8–2359.5 ms |
+| + pi-vim import | 815.8 ms | 731.5–876.0 ms |
 
-Subtracting those two medians gives **35.2 ms** for pi-vim's own share, but
-the host import's own run-to-run spread is **48.6 ms** — wider than the gap
-itself — and the extension import is measured second, on caches the host
-import warmed. Treat it as an upper bound rather than a measurement; on a
-loaded machine the same subtraction comes out negative.
+Subtracting those two medians gives **-315.4 ms** for pi-vim's own share — a
+negative cost, which is the harness saying the two launches are
+indistinguishable. The extension import is measured second, so it reuses the
+module and page caches the host import just warmed. Read this as *below the
+noise floor*, never as a speedup.
 
 ### memory
 
@@ -128,12 +136,12 @@ Median `heapUsed` right after import, over 5 runs with gc forced.
 
 | stage | median heap | min–max |
 | --- | ---: | ---: |
-| Pi host import | 45864.8 KiB | 45856.0–45866.5 KiB |
-| + pi-vim import | 48717.3 KiB | 48716.2–48719.9 KiB |
-| **pi-vim's own heap** | **2852.5 KiB** | — |
+| Pi host import | 45468.1 KiB | 45464.4–45469.8 KiB |
+| + pi-vim import | 46300.3 KiB | 46300.0–46303.5 KiB |
+| **pi-vim's own heap** | **832.2 KiB** | — |
 
-Unlike startup, this difference is resolvable: it is 271× the widest
-run-to-run spread of either row (10.5 KiB).
+Unlike startup, this difference is resolvable: it is 155× the widest
+run-to-run spread of either row (5.4 KiB).
 
 ### responsiveness
 
@@ -142,29 +150,40 @@ row times every key of the command, count digits included.
 
 | operation | per | median | p95 |
 | --- | --- | ---: | ---: |
-| `h` one column left, on a 4k-column line | keystroke | 445.92 µs | 447.91 µs |
-| an unbound printable key in normal mode (no-op) | keystroke | 0.70 µs | 0.71 µs |
-| `10w` across a 400-word line | command | 36.12 µs | 36.98 µs |
-| `3fX` across a 600-column line | command | 44.55 µs | 54.59 µs |
-| `200j` down a 320-line buffer | command | 2.71 µs | 2.76 µs |
-| `50p` char-wise put of a yanked word | command | 1832.55 µs | 1834.06 µs |
-| `w` on a 20-word line | keystroke | 1.08 µs | 1.11 µs |
-| `b` on a 20-word line | keystroke | 1.15 µs | 1.23 µs |
-| `w` on a 50-word line | keystroke | 1.27 µs | 1.29 µs |
-| `b` on a 50-word line | keystroke | 1.40 µs | 1.44 µs |
-| `w` on a 100-word line | keystroke | 1.64 µs | 1.65 µs |
-| `b` on a 100-word line | keystroke | 1.83 µs | 1.88 µs |
-| `w` on a 200-word line | keystroke | 2.52 µs | 2.55 µs |
-| `b` on a 200-word line | keystroke | 2.86 µs | 2.87 µs |
-| `w` on a 400-word line | keystroke | 4.51 µs | 4.71 µs |
-| `b` on a 400-word line | keystroke | 4.88 µs | 4.99 µs |
-| `dw` on a 400-word line | command | 9.16 µs | 9.23 µs |
-| `yw` on a 400-word line | command | 4.18 µs | 4.18 µs |
+| `h` one column left, on a 4k-column line | keystroke | 577.42 µs | 583.69 µs |
+| an unbound printable key in normal mode (no-op) | keystroke | 3.96 µs | 3.96 µs |
+| `10w` across a 400-word line | command | 46.63 µs | 48.70 µs |
+| `3fX` across a 600-column line | command | 49.55 µs | 50.79 µs |
+| `200j` down a 320-line buffer | command | 15.44 µs | 18.43 µs |
+| `gj` on 4,096 ASCII characters, 20 text columns | command | 476.25 µs | 491.18 µs |
+| `9999gj` on 4,096 ASCII characters, 20 text columns | command | 489.45 µs | 491.62 µs |
+| `gj` on 4,096 ASCII characters, 80 text columns | command | 477.66 µs | 483.65 µs |
+| `9999gj` on 4,096 ASCII characters, 80 text columns | command | 482.15 µs | 498.50 µs |
+| `gj` on 16,384 ASCII characters, 20 text columns | command | 1861.59 µs | 1898.91 µs |
+| `9999gj` on 16,384 ASCII characters, 20 text columns | command | 1969.84 µs | 1980.99 µs |
+| `gj` on 16,384 ASCII characters, 80 text columns | command | 1848.26 µs | 1876.56 µs |
+| `9999gj` on 16,384 ASCII characters, 80 text columns | command | 1895.09 µs | 1925.95 µs |
+| `50p` char-wise put of a yanked word | command | 96.11 µs | 101.70 µs |
+| `p` char-wise put of 1,000 ASCII characters | command | 25.16 µs | 27.05 µs |
+| `p` char-wise put of 4,000 ASCII characters | command | 68.00 µs | 74.90 µs |
+| `p` char-wise put of 16,000 ASCII characters | command | 186.72 µs | 187.45 µs |
+| `w` on a 20-word line | keystroke | 4.29 µs | 4.38 µs |
+| `b` on a 20-word line | keystroke | 4.50 µs | 4.50 µs |
+| `w` on a 50-word line | keystroke | 4.64 µs | 4.86 µs |
+| `b` on a 50-word line | keystroke | 4.84 µs | 4.87 µs |
+| `w` on a 100-word line | keystroke | 5.02 µs | 5.04 µs |
+| `b` on a 100-word line | keystroke | 5.09 µs | 5.19 µs |
+| `w` on a 200-word line | keystroke | 5.69 µs | 5.85 µs |
+| `b` on a 200-word line | keystroke | 6.31 µs | 6.41 µs |
+| `w` on a 400-word line | keystroke | 8.16 µs | 8.37 µs |
+| `b` on a 400-word line | keystroke | 8.25 µs | 8.89 µs |
+| `dw` on a 400-word line | command | 15.05 µs | 19.23 µs |
+| `yw` on a 400-word line | command | 11.02 µs | 11.18 µs |
 
 The costliest single keystroke is `h` one column left, on a 4k-column line, at
-446 µs; the costliest whole command is `50p` char-wise put of a yanked word,
-at 1833 µs. Both scale with the text they walk — the `w` and `b` ladders from
-20 to 400 words isolate that scaling.
+577 µs; the costliest whole command is `9999gj` on 16,384 ASCII characters, 20
+text columns, at 1970 µs. Both scale with the text they walk — the `w` and `b`
+ladders from 20 to 400 words isolate that scaling.
 
 ## published footprint
 
@@ -174,9 +193,9 @@ code and `README.md` count.
 
 | measure | actual | budget | headroom |
 | --- | ---: | ---: | ---: |
-| files | 17 | 17 | 0 |
-| packed size | 57,943 B | 58,500 B | 557 B |
-| unpacked size | 228,770 B | 229,600 B | 830 B |
+| files | 20 | 20 | 0 |
+| packed size | 80,553 B | 81,100 B | 547 B |
+| unpacked size | 304,991 B | 305,700 B | 709 B |
 
 ## reproducing this
 

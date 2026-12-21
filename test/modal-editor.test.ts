@@ -14,6 +14,13 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import { CURSOR_MARKER, visibleWidth } from "@earendil-works/pi-tui";
 import {
+  buildClipboardReadHelperSource,
+  buildNativeClipboardWriteHelperSource,
+  canSpawnJavaScriptHelper,
+  getClipboardReadCommands,
+  writeClipboardInChildProcess,
+} from "../clipboard-mirror.js";
+import {
   createPiVimEditorFactory,
   ModalEditor,
   setModeChangeCommandRunnerForTests,
@@ -35,8 +42,11 @@ import {
   createEditorWithSpy,
   createExtensionApiHarness,
   createMultiLineEditor,
+  hostFakeCursor,
+  hostUsesFakeCursor,
   sendKeys,
   setInternalCursor,
+  stripHostCursorMarkers,
   stubKeybindings,
   stubTheme,
   stubTui,
@@ -227,7 +237,7 @@ function findCursorMarkerLine(lines: string[]): string {
 }
 
 function removeCursorMarker(line: string): string {
-  return line.replace(CURSOR_MARKER, "");
+  return stripHostCursorMarkers(line);
 }
 
 function assertNoCursorShapeSequences(lines: string[]): void {
@@ -445,31 +455,18 @@ type HelperRunResult = {
 
 const CLIPBOARD_HELPER_TEST_TIMEOUT_MS = 5_000;
 
-async function getClipboardHelperSourceWithMock(
+function getClipboardHelperSourceWithMock(
   mockClipboardExpression: string,
-): Promise<string> {
-  const indexSource = await readFile(
-    new URL("../clipboard-mirror.ts", import.meta.url),
-    "utf8",
-  );
-  const match = /const CLIPBOARD_HELPER_SOURCE = `([\s\S]*?)`;/.exec(
-    indexSource,
-  );
-
-  assert.ok(match, "CLIPBOARD_HELPER_SOURCE not found");
-  assert.ok(match[1], "CLIPBOARD_HELPER_SOURCE was empty");
-
-  const requireLine = [
-    "const require = createRequire(",
-    "$",
-    "{JSON.stringify(PI_PACKAGE_BASE_URL)});",
-  ].join("");
+): string {
+  const mockModuleUrl = import.meta.url;
+  const helperSource = buildNativeClipboardWriteHelperSource(mockModuleUrl);
+  const requireLine = `const require = createRequire(${JSON.stringify(mockModuleUrl)});`;
   const clipboardLine = 'const clipboard = require("@mariozechner/clipboard");';
   const replacement = `const clipboard = ${mockClipboardExpression};`;
-  const helperSource = match[1];
-  const mockedSource = helperSource
-    .replace(`${requireLine}\n${clipboardLine}`, replacement)
-    .replace(["$", "{CLIPBOARD_HELPER_COPY_FAILED_EXIT_CODE}"].join(""), "2");
+  const mockedSource = helperSource.replace(
+    `${requireLine}\n${clipboardLine}`,
+    replacement,
+  );
 
   assert.notEqual(
     mockedSource,
@@ -486,32 +483,17 @@ async function getClipboardHelperSourceWithMock(
     true,
     "mock clipboard object missing",
   );
-
   return mockedSource;
 }
 
-async function getClipboardReadHelperSourceWithMock(
+function getClipboardReadHelperSourceWithMock(
   mockClipboardExpression: string,
-): Promise<string> {
-  const indexSource = await readFile(
-    new URL("../clipboard-mirror.ts", import.meta.url),
-    "utf8",
-  );
-  const match = /const CLIPBOARD_READ_HELPER_SOURCE = `([\s\S]*?)`;/.exec(
-    indexSource,
-  );
-
-  assert.ok(match, "CLIPBOARD_READ_HELPER_SOURCE not found");
-  assert.ok(match[1], "CLIPBOARD_READ_HELPER_SOURCE was empty");
-
-  const requireLine = [
-    "const require = createRequire(",
-    "$",
-    "{JSON.stringify(PI_PACKAGE_BASE_URL)});",
-  ].join("");
+): string {
+  const mockModuleUrl = import.meta.url;
+  const helperSource = buildClipboardReadHelperSource(mockModuleUrl);
+  const requireLine = `const require = createRequire(${JSON.stringify(mockModuleUrl)});`;
   const clipboardLine = 'const clipboard = require("@mariozechner/clipboard");';
   const replacement = `const clipboard = ${mockClipboardExpression};`;
-  const helperSource = match[1];
   const mockedSource = helperSource.replace(
     `${requireLine}\n${clipboardLine}`,
     replacement,
@@ -961,28 +943,28 @@ describe("mode transitions", () => {
     assert.equal(editor.getMode(), "normal");
   });
 
-  it("normal mode accepts bracketed paste payload as one undoable edit", () => {
+  it("normal mode drops bracketed paste payload without opening undo", () => {
     const { editor } = createEditorWithSpy("abc");
     resetUndoHistory(editor);
     sendKeys(editor, ["\x1b[200~PASTE\x1b[201~"]);
-    assert.equal(editor.getText(), "PASTEabc");
+    assert.equal(editor.getText(), "abc");
     assert.equal(editor.getMode(), "normal");
 
     sendKeys(editor, ["u"]);
     assert.equal(editor.getText(), "abc");
   });
 
-  it("normal mode accepts a split bracketed paste payload", () => {
+  it("normal mode drops a split bracketed paste payload", () => {
     const { editor } = createEditorWithSpy("abc");
     sendKeys(editor, ["\x1b[200~", "PASTE", "\x1b", "[201~", "x"]);
-    assert.equal(editor.getText(), "PASTEbc");
+    assert.equal(editor.getText(), "bc");
     assert.equal(editor.getMode(), "normal");
   });
 
   it("normal mode dispatches input trailing a bracketed paste", () => {
     const { editor } = createEditorWithSpy("abc");
     sendKeys(editor, ["\x1b[200~PASTE\x1b[201~x"]);
-    assert.equal(editor.getText(), "PASTEbc");
+    assert.equal(editor.getText(), "bc");
     assert.equal(editor.getMode(), "normal");
   });
 
@@ -1753,7 +1735,7 @@ describe("ex mini-mode", () => {
     assert.equal(session.editor.getRegister(), "h");
   });
 
-  it("non-printable input cancels ex mode and is reprocessed", () => {
+  it("unsupported control input preserves EX and does not replay as Normal", () => {
     const session = createEditorWithSpy("hello");
 
     sendKeys(session.editor, ["x", "u", ":", "q", "\x12"]);
@@ -1761,8 +1743,12 @@ describe("ex mini-mode", () => {
     assert.equal(session.quitCalls, 0);
     assert.deepEqual(session.notifications, []);
     assert.equal(session.editor.getMode(), "normal");
-    assert.equal(session.editor.getText(), "ello");
+    assert.equal(session.editor.getText(), "hello");
+    assert.deepEqual(session.editor.getCursor(), { line: 0, col: 0 });
     assert.equal(session.editor.getRegister(), "h");
+    assert.match(session.editor.render(80).at(-1) ?? "", / EX :q_ /);
+    sendKeys(session.editor, ["\x1b", "\x12"]);
+    assert.equal(session.editor.getText(), "ello");
   });
 
   it("unsupported ex commands do not quit", () => {
@@ -1877,7 +1863,20 @@ describe("ex pi-command bridge", () => {
   });
 
   it("reserves future vim ex names instead of dispatching them", () => {
-    for (const name of ["s", "g", "v", "d", "m", "t", "co", "j", "w", "r"]) {
+    // Intentional divergence: these names notify rather than execute Vim ex.
+    for (const name of [
+      "s",
+      "g",
+      "v",
+      "d",
+      "m",
+      "t",
+      "co",
+      "j",
+      "w",
+      "x",
+      "r",
+    ]) {
       const session = createBridgeSession("", [name]);
 
       runEx(session.editor, name);
@@ -1903,12 +1902,18 @@ describe("ex pi-command bridge", () => {
   });
 
   it("reserves a forced vim ex name", () => {
-    const session = createBridgeSession("", ["w"]);
-
-    runEx(session.editor, "w!");
-
-    assert.deepEqual(session.dispatched, []);
-    assert.deepEqual(session.notifications, ["Reserved ex command: :w!"]);
+    for (const name of ["w", "x"]) {
+      const session = createBridgeSession("draft", [name]);
+      const cursor = session.editor.getCursor();
+      runEx(session.editor, `${name}!`);
+      assert.deepEqual(session.dispatched, []);
+      assert.deepEqual(session.notifications, [
+        `Reserved ex command: :${name}!`,
+      ]);
+      assert.equal(session.editor.getText(), "draft");
+      assert.deepEqual(session.editor.getCursor(), cursor);
+      assert.equal(session.editor.getMode(), "normal");
+    }
   });
 
   it("reserves a name even when a pi command of that name exists", () => {
@@ -3401,6 +3406,50 @@ describe("cursor shape lifecycle", () => {
     assert.deepEqual(operations, ["set:true", `write:${RESET_CURSOR_SHAPE}`]);
   });
 
+  for (const previousOwner of [false, true]) {
+    it(`leaves the host cursor alone in degraded mode (previous Vim owner=${previousOwner})`, async (t) => {
+      t.after(setPiVimSettingsReaderForTests(() => ({})));
+      const extension = await installExtensionWithEditorFactory();
+      const tui = createCursorShapeTui();
+      if (previousOwner) {
+        const previous = extension.editorFactory(
+          tui,
+          stubTheme,
+          stubKeybindings,
+        );
+        focusEditor(previous);
+        previous.render(80);
+      }
+      assert.equal(Object.hasOwn(ModalEditor.prototype, "undo"), false);
+      Object.defineProperty(ModalEditor.prototype, "undo", {
+        value: undefined,
+        configurable: true,
+      });
+      t.after(() => {
+        Reflect.deleteProperty(ModalEditor.prototype, "undo");
+      });
+
+      const editor = extension.editorFactory(tui, stubTheme, stubKeybindings);
+      focusEditor(editor);
+      // Input-first detection must also bypass Vim without first rendering.
+      editor.handleInput("abc");
+      assert.equal(editor.getText(), "abc");
+      assert.doesNotMatch(editor.render(80).join("\n"), /INSERT|NORMAL/);
+      assert.equal(extension.notificationCalls, 1);
+      assert.deepEqual(extension.eventBusEmissions(), []);
+      const expectedWrites = previousOwner
+        ? [INSERT_CURSOR_SHAPE, RESET_CURSOR_SHAPE]
+        : [];
+      assert.deepEqual(tui.terminalWrites, expectedWrites);
+      assert.deepEqual(
+        tui.hardwareCursorValues,
+        previousOwner ? [true, false] : [],
+      );
+      await extension.emitShutdown();
+      assert.deepEqual(tui.terminalWrites, expectedWrites);
+    });
+  }
+
   it("skips startup enablement and cleanup cursor writes on unsupported runtimes", async () => {
     const extension = await installExtensionWithEditorFactory();
     const tui = createCursorShapeTui({ setShowHardwareCursor: false });
@@ -3513,35 +3562,48 @@ describe("cursor shape rendering", () => {
     const markerLine = findCursorMarkerLine(lines);
 
     assert.deepEqual(tui.terminalWrites, []);
-    assert.equal(markerLine.includes(SOFTWARE_CURSOR_SPACE), true);
+    assert.equal(markerLine.includes(hostFakeCursor(" ")), true);
     assertNoCursorShapeSequences(lines);
   });
 
-  it("preserves the software cursor while supported hardware cursor display is disabled", () => {
+  it("re-enables the hardware cursor when it has been disabled, restoring shape control", () => {
     const tui = createCursorShapeTui({ initialShowHardwareCursor: false });
     const editor = new ModalEditor(tui, stubTheme, stubKeybindings);
     focusEditor(editor);
 
-    const disabledLines = editor.render(20);
-    const disabledMarkerLine = findCursorMarkerLine(disabledLines);
+    const lines = editor.render(20);
+    const markerLine = findCursorMarkerLine(lines);
 
-    assert.deepEqual(tui.terminalWrites, []);
-    assert.equal(tui.getShowHardwareCursorCalls, 1);
-    assert.equal(disabledMarkerLine.includes(SOFTWARE_CURSOR_SPACE), true);
-    assertNoCursorShapeSequences(disabledLines);
-
-    tui.setShowHardwareCursor?.(true);
-    const enabledLines = editor.render(20);
-    const enabledMarkerLine = findCursorMarkerLine(enabledLines);
-
+    // pi-vim owns cursor shaping, so a disabled (but supported) hardware
+    // cursor is re-enabled rather than falling back to a software block.
     assert.deepEqual(tui.hardwareCursorValues, [true]);
     assert.deepEqual(tui.terminalWrites, [INSERT_CURSOR_SHAPE]);
-    assert.equal(tui.getShowHardwareCursorCalls, 2);
-    assert.equal(enabledMarkerLine.includes(SOFTWARE_CURSOR_SPACE), false);
-    assertNoCursorShapeSequences(enabledLines);
+    assert.equal(tui.getShowHardwareCursorCalls, 1);
+    assert.equal(markerLine.includes(SOFTWARE_CURSOR_SPACE), false);
+    assertNoCursorShapeSequences(lines);
   });
 
-  it("keeps the software cursor when focused render has no cursor marker", () => {
+  it("recovers cursor shape after the host disables the hardware cursor mid-session", () => {
+    // Models the reload regression: pi re-applies showHardwareCursor=false
+    // after pi-vim has already enabled it. The next render must re-assert and
+    // re-write the shape instead of leaving a stuck software block cursor.
+    const tui = createCursorShapeTui({ initialShowHardwareCursor: true });
+    const editor = new ModalEditor(tui, stubTheme, stubKeybindings);
+    focusEditor(editor);
+
+    editor.render(20);
+    assert.deepEqual(tui.terminalWrites, [INSERT_CURSOR_SHAPE]);
+
+    // Host (pi) disables the hardware cursor while the editor remains focused.
+    tui.setShowHardwareCursor?.(false);
+    tui.terminalWrites.length = 0;
+
+    editor.render(20);
+    assert.deepEqual(tui.hardwareCursorValues, [false, true]);
+    assert.deepEqual(tui.terminalWrites, [INSERT_CURSOR_SHAPE]);
+  });
+
+  it("follows the host cursor marker policy during autocomplete", () => {
     const tui = createCursorShapeTui({ initialShowHardwareCursor: true });
     const editor = new ModalEditor(tui, stubTheme, stubKeybindings);
     const internal = editor as unknown as { autocompleteState?: string | null };
@@ -3550,15 +3612,19 @@ describe("cursor shape rendering", () => {
 
     const lines = editor.render(20);
 
+    // 0.78 suppresses the marker during autocomplete; 1.4 keeps it for IME.
     assert.equal(
       lines.some((line) => line.includes(CURSOR_MARKER)),
-      false,
+      hostUsesFakeCursor,
     );
     assert.equal(
-      lines.some((line) => line.includes(SOFTWARE_CURSOR_SPACE)),
+      lines.some((line) => line.includes(hostFakeCursor(" "))),
       true,
     );
-    assert.deepEqual(tui.terminalWrites, []);
+    assert.deepEqual(
+      tui.terminalWrites,
+      hostUsesFakeCursor ? [INSERT_CURSOR_SHAPE] : [],
+    );
     assertNoCursorShapeSequences(lines);
   });
 });
@@ -3654,6 +3720,78 @@ describe("delete operator — dw / de / db / d$ / d0 / dd", () => {
     assert.equal(result.code, 0, result.stderr);
     assert.equal(result.signal, null);
     assert.equal(result.stdout, "");
+  });
+
+  it("only reuses process.execPath for an ordinary Node runtime", () => {
+    assert.equal(
+      canSpawnJavaScriptHelper({}, () => ({ isSea: () => false })),
+      true,
+    );
+    assert.equal(
+      canSpawnJavaScriptHelper({ bun: "1.3.14" }, () => undefined),
+      false,
+    );
+    assert.equal(
+      canSpawnJavaScriptHelper({}, () => ({ isSea: () => true })),
+      false,
+    );
+  });
+
+  it("selects standalone clipboard readers by platform", () => {
+    assert.deepEqual(getClipboardReadCommands("darwin", {}), [
+      { command: "/usr/bin/pbpaste", args: [] },
+    ]);
+    assert.deepEqual(
+      getClipboardReadCommands("linux", { TERMUX_VERSION: "1" }),
+      [{ command: "termux-clipboard-get", args: [] }],
+    );
+    assert.equal(
+      getClipboardReadCommands("win32", {})[0]?.command,
+      "powershell.exe",
+    );
+  });
+
+  it("standalone unavailable commands preserve best-effort editing and the unnamed register", async () => {
+    const { editor } = createEditorWithSpy("foo bar");
+    editor.setClipboardFn((text, signal) =>
+      writeClipboardInChildProcess(
+        text,
+        signal ?? new AbortController().signal,
+        {
+          canSpawnHelper: () => false,
+          platform: "linux",
+          env: {},
+          spawn: () => assert.fail("headless environment has no commands"),
+        },
+      ),
+    );
+    sendKeys(editor, ["d", "w"]);
+    await nextImmediate();
+    assert.equal(editor.getText(), "bar");
+    assert.equal(editor.getRegister(), "foo ");
+    assert.equal(editor.getMode(), "normal");
+    assert.deepEqual(editor.getCursor(), { line: 0, col: 0 });
+    editor.setClipboardReadFn(() =>
+      assert.fail("failed mirror must use shadow"),
+    );
+    sendKeys(editor, ["P"]);
+    assert.equal(editor.getText(), "foo bar");
+    assert.equal(editor.getRegister(), "foo ");
+    assert.deepEqual(editor.getCursor(), { line: 0, col: 3 });
+    sendKeys(editor, ["u"]);
+    assert.equal(editor.getText(), "bar");
+  });
+
+  it("standalone clipboard writes reject an already-aborted signal without spawning", async () => {
+    const controller = new AbortController();
+    controller.abort(new Error("copy cancelled"));
+    await assert.rejects(
+      writeClipboardInChildProcess("payload", controller.signal, {
+        canSpawnHelper: () => false,
+        spawn: () => assert.fail("aborted writes never spawn"),
+      }),
+      /copy cancelled/,
+    );
   });
 
   it("active clipboard write receives no abort event when superseded", async () => {
@@ -8418,8 +8556,8 @@ describe("undo / redo — u / ctrl+r", () => {
     assert.equal(editor.getRegister(), "keep");
   });
 
-  it("ctrl+k still cancels pending delete and clears stale redo history", () => {
-    const { editor } = createEditorWithSpy("abcd");
+  it("ctrl+k consumes pending delete without a host edit or losing redo", () => {
+    const { editor, clipboardWrites } = createEditorWithSpy("abcd");
 
     sendKeys(editor, ["x", "u"]);
     assert.equal(editor.getText(), "abcd");
@@ -8427,14 +8565,16 @@ describe("undo / redo — u / ctrl+r", () => {
 
     sendKeys(editor, ["d", "\x0b"]);
 
-    assert.equal(editor.getText(), "");
+    assert.equal(editor.getText(), "abcd");
     assert.deepEqual(editor.getCursor(), { line: 0, col: 0 });
     assert.equal(editor.getRegister(), "a");
+    assert.equal(editor.getMode(), "normal");
 
     sendKeys(editor, ["\x12"]);
-    assert.equal(editor.getText(), "");
+    assert.equal(editor.getText(), "bcd");
     assert.deepEqual(editor.getCursor(), { line: 0, col: 0 });
     assert.equal(editor.getRegister(), "a");
+    assert.deepEqual(clipboardWrites, ["a"]);
   });
 
   it("redo does not stomp a newer unnamed register value", () => {
@@ -9365,7 +9505,7 @@ describe("operator cancellation", () => {
 
     sendKeys(editor, ["\x1b[200~", "PASTE", "\x1b", "[201~", "w", "x"]);
 
-    assert.equal(editor.getText(), "PASTEfoo ar");
+    assert.equal(editor.getText(), "foo ar");
     assert.equal(editor.getRegister(), "b");
   });
 
@@ -9381,15 +9521,18 @@ describe("operator cancellation", () => {
     assert.equal(editor.getRegister(), "");
   });
 
-  it("non-printable invalid motion is passed through after cancel", () => {
+  it("unsupported motion cancels and is consumed (intentional host policy)", () => {
     const { editor } = createEditorWithSpy("abc");
 
-    // d + RightArrow should cancel d and still move right.
-    // Then x should delete 'b' (not 'a').
-    sendKeys(editor, ["d", "\x1b[C", "x"]);
+    // Normal owns unsupported keys, including arrows; cancelling d cannot
+    // dispatch a host motion or shortcut. The following x deletes 'a'.
+    sendKeys(editor, ["d", "\x1b[C"]);
+    assert.equal(editor.getText(), "abc");
+    assert.deepEqual(editor.getCursor(), { line: 0, col: 0 });
+    sendKeys(editor, ["x"]);
 
-    assert.equal(editor.getText(), "ac");
-    assert.equal(editor.getRegister(), "b");
+    assert.equal(editor.getText(), "bc");
+    assert.equal(editor.getRegister(), "a");
   });
 });
 
@@ -9870,6 +10013,7 @@ describe("visual mode — entering and leaving", () => {
     // manager claims the key as app.interrupt, so the stub must say so for
     // this assertion to mean anything.
     const interruptKeybindings = {
+      getKeys: () => [],
       matches: (data: string, action: string) =>
         data === "\x1b" && action === "app.interrupt",
     } as unknown as ConstructorParameters<typeof ModalEditor>[2];
@@ -9919,38 +10063,58 @@ describe("visual mode — footer label", () => {
     sendKeys(editor, ["l", "f"]);
     assert.ok(editor.render(80).at(-1)?.endsWith(" VISUAL f_ "));
   });
+});
 
-  it("highlights the complete character-wise visual selection", () => {
-    const { editor } = createEditorWithSpy("hello");
+describe("visual mode — selection rendering", () => {
+  function highlightedEditor(text: string): ModalEditor {
+    const tui = createCursorShapeTui({ initialShowHardwareCursor: true });
+    const editor = new ModalEditor(tui, stubTheme, stubKeybindings, {
+      selectionColorizer: (selected) => `<selected>${selected}</selected>`,
+    });
+    for (const char of text) editor.handleInput(char);
+    editor.handleInput("\x1b");
+    setInternalCursor(editor, 0, 0);
+    focusEditor(editor);
+    return editor;
+  }
 
-    sendKeys(editor, ["v", "l"]);
+  it("highlights the inclusive character-wise selection", () => {
+    const editor = highlightedEditor("hello");
+    sendKeys(editor, ["v", "l", "l"]);
 
-    const content = editor.render(80)[1] ?? "";
-    assert.ok(content.includes("\x1b[7mh\x1b[27m"));
-    assert.ok(content.includes("\x1b[7me\x1b[0m"));
-    assert.equal(content.includes("\x1b[7ml"), false);
+    const line = removeCursorMarker(findCursorMarkerLine(editor.render(20)));
+
+    assert.ok(
+      line.startsWith("<selected>he</selected><selected>l</selected>lo"),
+    );
   });
 
-  it("highlights line-wise and wrapped visual selections", () => {
-    const linewise = createMultiLineEditor("one\ntwo\nthree");
-    sendKeys(linewise.editor, ["V", "j"]);
-    const linewiseLines = linewise.editor.render(40);
+  it("highlights whole lines and their EOL cells", () => {
+    const editor = highlightedEditor("first\nsecond");
+    sendKeys(editor, ["V", "j"]);
 
-    assert.ok(linewiseLines[1]?.includes("\x1b[7mone\x1b[27m"));
-    assert.ok(linewiseLines[2]?.includes("\x1b[7mt\x1b[0m"));
-    assert.equal(linewiseLines[3]?.includes("\x1b[7m"), false);
+    const lines = editor.render(20).map(removeCursorMarker);
 
-    const wrapped = createEditorWithSpy("one two three four five six seven");
-    sendKeys(wrapped.editor, ["v", "l", "l", "l"]);
-    const wrappedLines = wrapped.editor.render(12);
+    assert.ok(lines[1]?.startsWith("<selected>first </selected>"));
+    assert.ok(
+      lines[2]
+        ?.replaceAll("</selected><selected>", "")
+        .startsWith("<selected>second </selected>"),
+    );
+  });
 
-    assert.ok(wrappedLines[1]?.includes("\x1b[7mone\x1b[27m"));
-    assert.equal(wrappedLines[2]?.includes("\x1b[7m"), false);
+  it("keeps line-wise highlighting aligned across wrapped rows", () => {
+    const editor = highlightedEditor("alpha beta");
+    sendKeys(editor, ["V"]);
 
-    const acrossWrap = createEditorWithSpy("one two three four");
-    sendKeys(acrossWrap.editor, ["v", ...Array.from({ length: 8 }, () => "l")]);
-    const acrossWrapLines = acrossWrap.editor.render(12);
-    assert.ok(acrossWrapLines[2]?.includes("\x1b[7mt\x1b[0m"));
+    const lines = editor.render(8).map(removeCursorMarker);
+
+    assert.ok(
+      lines[1]
+        ?.replaceAll("</selected><selected>", "")
+        .startsWith("<selected>alpha </selected>"),
+    );
+    assert.ok(lines[2]?.startsWith("<selected>beta </selected>"));
   });
 });
 

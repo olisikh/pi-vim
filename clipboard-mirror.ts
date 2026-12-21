@@ -1,19 +1,35 @@
-import { spawn, spawnSync } from "node:child_process";
-import { join } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+  type ClipboardReadOptions,
+  ClipboardSpawnError,
+  type ClipboardWriteOptions,
+  canSpawnJavaScriptHelper,
+  createClipboardAbortError,
+  getAbortError,
+  getClipboardReadCommands,
+  readClipboardCommands,
+  spawnClipboardWrite,
+  writeClipboardWithPlatformCommands,
+} from "./clipboard-platform.js";
+
+export {
+  type ClipboardReadCommand,
+  canSpawnJavaScriptHelper,
+  getClipboardReadCommands,
+} from "./clipboard-platform.js";
 
 const PI_NATIVE_CLIPBOARD_TIMEOUT_MS = 5000;
 const CLIPBOARD_WRITE_TIMEOUT_MS = PI_NATIVE_CLIPBOARD_TIMEOUT_MS + 500;
 const CLIPBOARD_SPAWN_FAILURE_LIMIT = 3;
-const CLIPBOARD_READ_TIMEOUT_MS = 750;
-const CLIPBOARD_READ_MAX_BUFFER_BYTES = 1024 * 1024;
 
 export type ClipboardWriteFn = (
   text: string,
   signal: AbortSignal,
 ) => Promise<void>;
 export type ClipboardReadFn = () => string | null;
-type ClipboardProcess = ReturnType<typeof spawn>;
 
 type ClipboardCircuitBreaker = {
   consecutiveEnvironmentFailures: number;
@@ -29,14 +45,6 @@ function resetClipboardCircuitBreaker(): void {
   processClipboardCircuitBreaker.consecutiveEnvironmentFailures = 0;
   processClipboardCircuitBreaker.disabled = false;
 }
-
-class ClipboardSpawnError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.name = "ClipboardSpawnError";
-  }
-}
-
 type SpawnErrnoLike = Error & { code?: unknown; syscall?: unknown };
 
 function isNodeSpawnErrno(error: unknown): boolean {
@@ -55,25 +63,76 @@ function isClipboardEnvironmentFailure(error: unknown): boolean {
   return error instanceof ClipboardSpawnError || isNodeSpawnErrno(error);
 }
 
-function resolvePiPackageBaseUrl(): string {
+function tryResolvePiCodingAgentModuleUrl(): string | undefined {
   const packageDir = process.env.PI_PACKAGE_DIR;
-  if (packageDir) {
-    return pathToFileURL(join(packageDir, "package.json")).href;
+  if (packageDir) return pathToFileURL(join(packageDir, "package.json")).href;
+  try {
+    return import.meta.resolve("@earendil-works/pi-coding-agent");
+  } catch {
+    try {
+      const cliPath = process.argv[1];
+      if (!cliPath || !existsSync(cliPath)) return undefined;
+
+      let distDir = dirname(realpathSync(cliPath));
+      if (basename(distDir) === "bundle") distDir = dirname(distDir);
+      const modulePath = join(distDir, "index.js");
+
+      if (
+        basename(distDir) === "dist" &&
+        basename(dirname(distDir)) === "pi-coding-agent" &&
+        existsSync(modulePath)
+      ) {
+        return pathToFileURL(modulePath).href;
+      }
+    } catch {
+      // Compiled runtimes may expose virtual entrypoints through existsSync()
+      // that cannot be resolved through the host filesystem.
+    }
+    return undefined;
   }
-  return import.meta.resolve("@earendil-works/pi-coding-agent");
 }
 
-const PI_PACKAGE_BASE_URL = resolvePiPackageBaseUrl();
-// A standalone Bun build reports the Pi executable as process.execPath, but
-// process.argv[0] remains the Bun runtime that can execute a helper script.
+const CLIPBOARD_HELPER_COPY_FAILED_EXIT_CODE = 2;
+// Standalone Bun exposes the embedded executable as execPath; argv[0] remains
+// the reusable Bun runtime. PI_PACKAGE_DIR identifies Pi's native dependency.
 const CLIPBOARD_RUNTIME = process.versions.bun
   ? (process.argv[0] ?? process.execPath)
   : process.execPath;
-const CLIPBOARD_HELPER_COPY_FAILED_EXIT_CODE = 2;
-const CLIPBOARD_HELPER_SOURCE = `
+const canSpawnClipboardHelper = (): boolean =>
+  Boolean(process.versions.bun && process.env.PI_PACKAGE_DIR) ||
+  canSpawnJavaScriptHelper();
+
+type ClipboardHelperSources = {
+  moduleUrl: string;
+  read: string;
+  write: string;
+};
+
+let clipboardHelperSources: ClipboardHelperSources | null | undefined;
+
+export function buildClipboardWriteHelperSource(moduleUrl: string): string {
+  return `
+import { copyToClipboard } from ${JSON.stringify(moduleUrl)};
+const chunks = [];
+for await (const chunk of process.stdin) {
+  chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+}
+
+try {
+  await Promise.resolve(copyToClipboard(Buffer.concat(chunks).toString("utf8")));
+} catch {
+  process.exitCode = ${CLIPBOARD_HELPER_COPY_FAILED_EXIT_CODE};
+}
+`;
+}
+
+export function buildNativeClipboardWriteHelperSource(
+  moduleUrl: string,
+): string {
+  return `
 import { createRequire } from "node:module";
 
-const require = createRequire(${JSON.stringify(PI_PACKAGE_BASE_URL)});
+const require = createRequire(${JSON.stringify(moduleUrl)});
 const clipboard = require("@mariozechner/clipboard");
 const chunks = [];
 for await (const chunk of process.stdin) {
@@ -86,11 +145,13 @@ try {
   process.exitCode = ${CLIPBOARD_HELPER_COPY_FAILED_EXIT_CODE};
 }
 `;
+}
 
-const CLIPBOARD_READ_HELPER_SOURCE = `
+export function buildClipboardReadHelperSource(moduleUrl: string): string {
+  return `
 import { createRequire } from "node:module";
 
-const require = createRequire(${JSON.stringify(PI_PACKAGE_BASE_URL)});
+const require = createRequire(${JSON.stringify(moduleUrl)});
 const clipboard = require("@mariozechner/clipboard");
 if (!await clipboard.hasText()) {
   process.exit(0);
@@ -100,178 +161,94 @@ if (typeof text === "string") {
   process.stdout.write(text);
 }
 `;
-
-export function readClipboardInChildProcess(): string | null {
-  try {
-    const result = spawnSync(
-      CLIPBOARD_RUNTIME,
-      ["--input-type=module", "-e", CLIPBOARD_READ_HELPER_SOURCE],
-      {
-        encoding: "utf8",
-        maxBuffer: CLIPBOARD_READ_MAX_BUFFER_BYTES,
-        stdio: ["ignore", "pipe", "ignore"],
-        timeout: CLIPBOARD_READ_TIMEOUT_MS,
-        windowsHide: true,
-      },
-    );
-
-    if (result.error || result.status !== 0 || result.signal) return null;
-    return result.stdout ?? "";
-  } catch {
-    return null;
-  }
 }
 
-function createClipboardAbortError(message: string): Error {
-  const error = new Error(message);
-  error.name = "AbortError";
-  return error;
+function getClipboardHelperSources(): ClipboardHelperSources | null {
+  if (clipboardHelperSources !== undefined) return clipboardHelperSources;
+
+  const moduleUrl = tryResolvePiCodingAgentModuleUrl();
+  clipboardHelperSources = moduleUrl
+    ? {
+        moduleUrl,
+        read: buildClipboardReadHelperSource(moduleUrl),
+        write:
+          process.versions.bun && process.env.PI_PACKAGE_DIR
+            ? buildNativeClipboardWriteHelperSource(moduleUrl)
+            : buildClipboardWriteHelperSource(moduleUrl),
+      }
+    : null;
+  return clipboardHelperSources;
 }
 
-function getAbortError(signal: AbortSignal): Error {
-  return signal.reason instanceof Error
-    ? signal.reason
-    : createClipboardAbortError("clipboard write aborted");
+export function createClipboardModuleProbe(
+  resolveModule: (moduleUrl: string) => string = (moduleUrl) =>
+    createRequire(moduleUrl).resolve("@mariozechner/clipboard"),
+): () => boolean {
+  let available: boolean | undefined;
+  return () => {
+    if (available !== undefined) return available;
+    const moduleUrl = getClipboardHelperSources()?.moduleUrl;
+    try {
+      available = moduleUrl !== undefined && Boolean(resolveModule(moduleUrl));
+    } catch {
+      // Pi 1.x no longer ships the legacy native clipboard dependency.
+      available = false;
+    }
+    return available;
+  };
 }
 
-function killClipboardProcess(child: ClipboardProcess): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+// Host dependencies cannot change during a process; cache absence too. Tests
+// create isolated probes so injected resolvers never poison the process cache.
+const hasClipboardModule = createClipboardModuleProbe();
 
-  try {
-    child.kill("SIGKILL");
-  } catch {
-    return;
-  }
+type ClipboardHelperReadOptions = ClipboardReadOptions & {
+  hasClipboardModule?: () => boolean;
+};
+
+export function readClipboardInChildProcess(
+  options: ClipboardHelperReadOptions = {},
+): string | null {
+  const helperSources =
+    (options.canSpawnHelper ?? canSpawnClipboardHelper)() &&
+    (options.hasClipboardModule ?? hasClipboardModule)()
+      ? getClipboardHelperSources()
+      : null;
+  return readClipboardCommands(
+    helperSources
+      ? [
+          {
+            command: CLIPBOARD_RUNTIME,
+            args: ["--input-type=module", "-e", helperSources.read],
+          },
+        ]
+      : getClipboardReadCommands(options.platform, options.env),
+    options,
+  );
 }
 
-export function writeClipboardInChildProcess(
+export async function writeClipboardInChildProcess(
   text: string,
   signal: AbortSignal,
+  options: ClipboardWriteOptions = {},
 ): Promise<void> {
-  return new Promise<void>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(getAbortError(signal));
-      return;
-    }
-
-    let child: ClipboardProcess | null = null;
-    let settled = false;
-    const stdoutChunks: Buffer[] = [];
-
-    function finish(error?: unknown): void {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener("abort", onAbort);
-      if (error) {
-        reject(error);
-      } else {
-        resolve();
-      }
-    }
-
-    function onAbort(): void {
-      if (child) {
-        killClipboardProcess(child);
-      }
-      finish(getAbortError(signal));
-    }
-
-    try {
-      child = spawn(
-        CLIPBOARD_RUNTIME,
-        ["--input-type=module", "-e", CLIPBOARD_HELPER_SOURCE],
-        {
-          stdio: ["pipe", "pipe", "ignore"],
-          windowsHide: true,
-        },
-      );
-    } catch (error) {
-      finish(
-        new ClipboardSpawnError("clipboard helper spawn failed", {
-          cause: error,
-        }),
-      );
-      return;
-    }
-
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    child.stdout?.on("data", (chunk: Buffer | string) => {
-      stdoutChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-    });
-    child.stdout?.on("error", (error) => {
-      finish(error);
-    });
-
-    child.once("error", (error) => {
-      finish(
-        new ClipboardSpawnError("clipboard helper spawn failed", {
-          cause: error,
-        }),
-      );
-    });
-
-    child.once("close", (code) => {
-      if (settled) return;
-
-      if (signal.aborted) {
-        finish(getAbortError(signal));
-        return;
-      }
-
-      if (code === 0) {
-        try {
-          for (const chunk of stdoutChunks) {
-            process.stdout.write(chunk);
-          }
-        } catch (error) {
-          finish(error);
-          return;
-        }
-        finish();
-        return;
-      }
-
-      // Exit code 2 means the helper ran but the copy itself failed; that is
-      // a clipboard-backend failure, not an environment failure, so it must
-      // not count toward the spawn circuit breaker.
-      if (code === CLIPBOARD_HELPER_COPY_FAILED_EXIT_CODE) {
-        finish(new Error("clipboard helper reported a failed copy"));
-        return;
-      }
-
-      finish(
-        new ClipboardSpawnError(
-          `clipboard helper failed with exit code ${code ?? "null"}`,
-        ),
-      );
-    });
-
-    if (!child.stdin) {
-      killClipboardProcess(child);
-      finish(new ClipboardSpawnError("clipboard helper stdin unavailable"));
-      return;
-    }
-
-    child.stdin.on("error", (error: NodeJS.ErrnoException) => {
-      if (signal.aborted) {
-        finish(getAbortError(signal));
-        return;
-      }
-
-      if (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED") {
-        return;
-      }
-
-      finish(error);
-    });
-
-    try {
-      child.stdin.end(text);
-    } catch (error) {
-      finish(error);
-    }
-  });
+  if (signal.aborted) throw getAbortError(signal);
+  if (!(options.canSpawnHelper ?? canSpawnClipboardHelper)()) {
+    return writeClipboardWithPlatformCommands(text, signal, options);
+  }
+  const helperSources = getClipboardHelperSources();
+  if (!helperSources)
+    throw new ClipboardSpawnError("clipboard helper module unavailable");
+  return spawnClipboardWrite(
+    {
+      command: CLIPBOARD_RUNTIME,
+      args: ["--input-type=module", "-e", helperSources.write],
+    },
+    text,
+    signal,
+    options,
+    true,
+  );
 }
 
 export class ClipboardMirror {
